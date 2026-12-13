@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -305,6 +306,40 @@ class ScaleTests(unittest.TestCase):
                 report = matrix.run_study(temp, smoke=True, max_updates=2)
             self.assertEqual(seen, [42])
             self.assertEqual(report["remaining_updates"], 0)
+
+    def test_two_gpu_worker_dispatch(self):
+        """The VM launcher assigns disjoint canonical seed groups to GPUs."""
+        project = Path(__file__).resolve().parents[1]
+        if str(project) not in sys.path:
+            sys.path.insert(0, str(project))
+        import run_scale
+
+        children = [mock.Mock(), mock.Mock()]
+        for child in children:
+            child.wait.return_value = 0
+        argv = ["run_scale.py", "--vm", "--current-env", "--workers", "2",
+                "--devices", "0", "1", "--work-dir", "scale-worker-test"]
+        with (mock.patch.object(sys, "argv", argv),
+              mock.patch.object(run_scale.subprocess, "Popen", side_effect=children) as popen,
+              mock.patch.object(matrix, "run_study", return_value={"complete": True}) as study):
+            run_scale.main()
+
+        calls = popen.call_args_list
+        self.assertEqual(len(calls), 2)
+        commands = [call.args[0] for call in calls]
+        envs = [call.kwargs["env"] for call in calls]
+        self.assertEqual([env["CUDA_VISIBLE_DEVICES"] for env in envs], ["0", "1"])
+        self.assertIn(["--seeds", "42", "44", "46"],
+                      [command[i:i+4] for command in commands
+                       for i, value in enumerate(command[:-3]) if value == "--seeds"])
+        self.assertIn(["--seeds", "43", "45"],
+                      [command[i:i+3] for command in commands
+                       for i, value in enumerate(command[:-2]) if value == "--seeds"])
+        self.assertTrue(all("--worker" in command and "--vm" in command
+                            for command in commands))
+        study.assert_called_once()
+        self.assertEqual(study.call_args.kwargs["seeds"], [42, 43, 44, 45, 46])
+        self.assertTrue(study.call_args.kwargs["cuda"])
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
                          "CUDA bf16 unavailable")
