@@ -1,5 +1,10 @@
 # Language subset sweep — STATE AT STOP (T-OD.13 TEST 2)
 
+> **Superseded pause record.** All 45 cells and their depth controls
+> completed in T-OD.13b. The resume instructions below applied only at
+> the pause. See [the final aggregate](../results/language/subset_sweep.json) and
+> [the interpretation of the gaps](../RESEARCH_STATE.md).
+
 Stopped on request ("abort everything, resume tomorrow"). Both processes killed;
 no `python.exe` left running and the GPU is idle (213/8188 MiB). All run
 directories are on disk and untouched; nothing was deleted or edited.

@@ -1,6 +1,6 @@
 # TASKS_LANGUAGE.md â€” MoRE on English text
 
-Derived from [plan_language.md](plan_language.md), constrained by
+Derived from [plan_language.md](obsolete/plan_language.md), constrained by
 [updated_rules.md](updated_rules.md) and [updated_objective.md](updated_objective.md).
 Operating rules: [CLAUDE.md](CLAUDE.md). The arithmetic ledger is
 [TASKS.md](TASKS.md) and is **closed** â€” do not add language tasks there.

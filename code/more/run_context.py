@@ -763,10 +763,10 @@ class RunContext:
 
     # -- stdout capture ----------------------------------------------------- #
 
-    def open_log(self) -> None:
+    def open_log(self, *, append: bool = False) -> None:
         if self._log_handle is not None:
             return
-        self._log_handle = open(self.path("stdout.log"), "w", encoding="utf-8",
+        self._log_handle = open(self.path("stdout.log"), "a" if append else "w", encoding="utf-8",
                                 buffering=1)
         self._saved_stdout, self._saved_stderr = sys.stdout, sys.stderr
         sys.stdout = _Tee(self._saved_stdout, self._log_handle)

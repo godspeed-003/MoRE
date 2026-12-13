@@ -1,0 +1,284 @@
+"""Scale protocol tests. No full training allocation or dataset download."""
+import csv
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+from more import scale as s
+from more import scale_data as sd
+from more import scale_matrix as matrix
+
+
+def small(arm="more", precision="fp32"):
+    raw = json.loads(s.DEFAULT.read_text())
+    raw["model"].update(d_model=16, n_heads=2, num_blocks=2, max_depth=3)
+    raw["data"].update(seq_len=8, validation_tokens=17)
+    raw["training"].update(accumulation=2, precision=precision, warmup_updates=2)
+    cfg = s.resolve(raw, arm)
+    cfg["data"]["vocab_size"] = 61  # small synthetic test vocabulary only
+    cfg["provenance"] = dict(seed=42)
+    cfg["logging"] = dict(experiment_group="scale_unit_test")
+    return cfg
+
+
+class ScaleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(2)
+
+    def test_publish_windows_lock(self):
+        denied = PermissionError("Access is denied")
+        denied.winerror = 5
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(sd.time, "sleep") as sleep:
+            target = Path(temp) / "metrics.json"
+            sd.save_json(target, {"step": 1})
+            original = Path.replace
+            attempts = []
+
+            def locked(source, destination):
+                attempts.append(destination)
+                if len(attempts) <= 2:
+                    self.assertEqual(json.loads(target.read_text()), {"step": 1})
+                    raise denied
+                return original(source, destination)
+
+            with mock.patch.object(Path, "replace", locked):
+                sd.save_json(target, {"step": 2})
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(sleep.call_count, 2)
+            with mock.patch.object(Path, "replace", side_effect=denied) as replace:
+                with self.assertRaises(PermissionError):
+                    sd.save_json(target, {"step": 3})
+                self.assertEqual(replace.call_count, 7)
+            self.assertEqual(json.loads(target.read_text()), {"step": 2})
+            with mock.patch.object(Path, "replace", side_effect=PermissionError()) as replace:
+                with self.assertRaises(PermissionError):
+                    sd.save_json(target, {"step": 4})
+                replace.assert_called_once()
+
+    def test_budget(self):
+        raw = json.loads(s.DEFAULT.read_text())
+        plan = s.plan(s.resolve(raw))
+        self.assertEqual(plan["parameters"], 1_501_274_910)
+        self.assertEqual(plan["target_tokens"], 30_025_498_200)
+        self.assertEqual(plan["optimizer_updates"], 229080)
+        self.assertEqual(plan["final_update_tokens"], 35960)
+        self.assertEqual(plan["tokens_per_epoch"], 6_005_099_640)
+        for a, count in zip(s.ARMS, (1_501_205_760, 1_501_090_565, 1_501_274_910)):
+            arm = s.plan(s.resolve(raw, a))
+            self.assertEqual(arm["parameters"], count)
+            for field in ["parameters", "non_embedding"]:
+                self.assertLess(abs(arm[field] / plan[field] - 1), .001)
+            for field in ["target_tokens", "optimizer_updates", "final_update_tokens",
+                          "tokens_per_epoch", "tokens_per_update", "updates_per_epoch"]:
+                self.assertEqual(arm[field], plan[field])
+            for epoch in range(1, 6):
+                step = epoch * 45816
+                self.assertEqual(s.tokens_at(arm, step), 6_005_099_640 * epoch)
+                self.assertEqual(s.tokens_at(arm, step) - s.tokens_at(arm, step-1), 35960)
+        raw["training"]["precision"] = "fp16"
+        with self.assertRaises(ValueError):
+            s.resolve(raw)
+
+    def test_stream_offsets(self):
+        source = np.arange(50, dtype=np.uint16)
+        bt = list(sd.batches(source, 4, 37, 2, 8, "cpu"))
+        self.assertEqual([len(x.flatten()) for x, _ in bt], [16, 16, 5])
+        self.assertEqual(torch.cat([y.flatten() for _, y in bt]).tolist(), list(range(5, 42)))
+        for x, y in bt:
+            self.assertTrue(torch.equal(x + 1, y))
+
+    def test_arms_and_causality(self):
+        torch.manual_seed(42)
+        x = torch.randint(0, 61, (2, 8))
+        for a in ["moe", "mor", "more"]:
+            net = s.ScaleLM(small(a)).eval()
+            self.assertIs(net.lm_head.weight, net.tok_embed.weight)
+            with torch.no_grad():
+                y, _, _, stats = net(x)
+                z = x.clone()
+                z[:, 5:] = (x[:, 5:] + 14) % 61
+                # Same bound as TLC.4. Sparse routing and ACT can change
+                # matrix row counts when suffixes change.
+                tol = 8 * torch.finfo(torch.float32).eps
+                torch.testing.assert_close(y[:, :5], net(z)[0][:, :5], rtol=0, atol=tol)
+            # A causal graph has exactly zero derivative w.r.t. future
+            # embeddings. A missing mask must fail on the same weights.
+            for masked in (True, False):
+                if not masked:
+                    for b in net.blocks:
+                        b.causal_mask = lambda length, device: None
+                saved = []
+                hook = net.tok_embed.register_forward_hook(
+                    lambda module, inputs, output: saved.append(output))
+                logits = net(x)[0]
+                hook.remove()
+                grad = torch.autograd.grad(logits[:, :5].square().sum(), saved[0])[0]
+                self.assertEqual(bool(grad[:, 5:].count_nonzero()), not masked)
+                if not masked:
+                    self.assertGreater(float((net(z)[0][:, :5] - logits[:, :5]).detach().abs().max()), .001)
+            self.assertEqual(stats["mean_halt_mass"], 1.)
+            self.assertEqual(stats["expert_evaluations"], stats["dispatched"])
+            if a == "more":
+                self.assertEqual(stats["router_calls"], 2)
+                self.assertGreater(stats["dispatch_steps"], 2)
+            if a == "moe":
+                self.assertEqual(stats["exit_N"], 1)
+
+    def test_rematerialization(self):
+        torch.manual_seed(43)
+        cfg = small()
+        x = torch.randint(0, 61, (2, 8))
+        net = s.ScaleLM(cfg)
+        grads = []
+        for flag in [False, True]:
+            net.zero_grad(set_to_none=True)
+            net.remat = flag
+            loss, _ = s.calculate(net, cfg, x, x.roll(-1), .001)
+            loss.backward()
+            grads.append({n: p.grad.clone() for n, p in net.named_parameters() if p.grad is not None})
+        self.assertEqual(grads[0].keys(), grads[1].keys())
+        self.assertTrue(all(torch.equal(v, grads[1][k]) for k, v in grads[0].items()))
+
+    def test_prepare_restart_and_validation(self):
+        import tiktoken
+        doc = next(str(j) for j in range(100000) if sd.split(str(j)) == "val")
+        tr = next(str(j) for j in range(100000) if sd.split(str(j)) == "train")
+        class Encoder:
+            n_vocab = 50257
+            eot_token = 50256
+            def encode_ordinary_batch(self, texts):
+                return [[11] if x == tr else [22] for x in texts]
+
+        def interrupted(part, root):
+            yield [doc, tr]
+            if part["path"] == 2:
+                raise OSError("interrupted")
+
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(
+                sd, "index", return_value=[{"path": 1}, {"path": 2}]), mock.patch.object(
+                tiktoken, "get_encoding", return_value=Encoder()):
+            root = Path(name)
+            with mock.patch.object(sd, "texts", interrupted), self.assertRaises(OSError):
+                sd.prepare(root, 5, 4)
+            self.assertEqual(json.loads((root / "progress.json").read_text())["shards"], [{"path": 1}])
+            def restart(part, root):
+                self.assertEqual(part["path"], 2)
+                yield [tr, doc, tr, doc]
+            with mock.patch.object(sd, "texts", restart):
+                sd.prepare(root, 5, 4)
+            data, _ = sd.open_streams(root, 5, 4)
+            self.assertEqual(data["train"].tolist(), [11, 50256]*3)
+            self.assertEqual(data["val"].tolist(), [22, 50256, 22, 50256, 22])
+            del data
+            with self.assertRaises(ValueError):
+                sd.open_streams(root, 6, 4)
+            (root / "val.bin").write_bytes(b"x"*10)
+            with self.assertRaises(ValueError):
+                sd.open_streams(root, 5, 4)
+
+    def test_resume_exact(self):
+        rng = np.random.default_rng(4)
+        streams = {k: rng.integers(0, 61, 80, dtype=np.uint16) for k in ["train", "val"]}
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()):
+            def run(stop=None, load=None, seed=42):
+                cfg = small()
+                cfg["model"]["dropout"] = .1
+                cfg["provenance"]["seed"] = seed
+                schedule = s.plan(cfg, smoke_epoch_tokens=37)
+                cfg["training"].update(target_tokens=185, optimizer_updates=15)
+                with s.RunContext.create({}, cfg, runs_root=root) as ctx:
+                    s.train(cfg, ctx, streams, torch.device("cpu"), schedule, load, stop)
+                    return Path(ctx.dir)
+            whole = run()
+            checkpoint = run(stop=5) / "latest.pt"
+            with self.assertRaises(ValueError):
+                run(load=checkpoint, seed=43)
+            tail = run(load=checkpoint)
+            saved = [torch.load(q / "latest.pt", weights_only=True) for q in [whole, tail]]
+            self.assertEqual(saved[1]["tokens"], 185)
+            self.assertEqual(saved[1]["update"], 15)
+            self.assertEqual(saved[1]["best_loss"], saved[0]["best_loss"])
+            self.assertEqual(len(saved[1]["history"]), 5)
+            self.assertEqual([h["val/task_loss"] for h in saved[0]["history"]],
+                             [h["val/task_loss"] for h in saved[1]["history"]])
+            for k, v in saved[0]["model"].items():
+                self.assertTrue(torch.equal(v, saved[1]["model"][k]), k)
+            net = s.ScaleLM(small())
+            net.load_state_dict(torch.load(tail / "checkpoint.pt", weights_only=True))
+            self.assertIn("val/task_loss", json.loads((tail / "metrics.json").read_text()))
+
+    def test_matrix_recovery_after_final_save(self):
+        """Lose the last report, then recover the arm without charging its old steps."""
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            work = Path(temp)
+            directory = work / "smoke-cpu-seed42"
+            state = directory / "matrix.json"
+            save = sd.save_json
+
+            def interrupt(path, obj):
+                if path.name == "metrics.json" and obj["step"] == 10:
+                    raise OSError("simulated interruption after latest.pt")
+                return save(path, obj)
+
+            with mock.patch.object(s, "save_json", interrupt), self.assertRaisesRegex(
+                    OSError, "simulated interruption"):
+                matrix.run(work, smoke=True)
+            first = json.loads(state.read_text())["runs"]["moe"]
+            self.assertEqual(first["status"], "running")
+            root = directory / "runs" / first["id"]
+            with (root / "results.tsv").open("ab") as f:
+                f.write(b"uncommitted row\n")
+            report = matrix.run(work, smoke=True, max_updates=1)
+            self.assertEqual(list(report["final_epoch"]), ["moe"])
+            self.assertFalse(report["complete"])
+            self.assertEqual(json.loads(state.read_text())["runs"]["mor"]["step"], 1)
+            self.assertEqual(next(root.glob("uncommitted-*.tsv")).read_bytes(), b"uncommitted row\n")
+            with (root / "results.tsv").open(encoding="utf8", newline="") as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual([int(r["update_tokens"]) for r in rows], [64, 13] * 5)
+            self.assertEqual([int(r["step"]) for r in rows], list(range(1, 11)))
+            report = matrix.run(work, smoke=True)
+            self.assertTrue(report["complete"])
+            self.assertEqual(list(report["final_epoch"]), list(s.ARMS))
+            with (directory / "epochs.tsv").open(encoding="utf8", newline="") as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual([int(r["tokens"]) for r in rows], [77, 154, 231, 308, 385] * 3)
+            with mock.patch.object(s, "train", side_effect=AssertionError("repeated arm")):
+                self.assertEqual(matrix.run(work, smoke=True), report)
+            with mock.patch.object(matrix, "engine_digest", return_value="changed"):
+                with self.assertRaisesRegex(ValueError, "Changed code"):
+                    matrix.run(work, smoke=True)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+                         "CUDA bf16 unavailable")
+    def test_bf16(self):
+        torch.manual_seed(42)
+        cfg = small(precision="bf16")
+        net = s.ScaleLM(cfg).cuda()
+        x = torch.randint(0, 61, (2, 8), device="cuda")
+        with torch.no_grad():
+            ref = net(x)[0]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                mixed = net(x)[0]
+                self.assertEqual(mixed.dtype, torch.bfloat16)
+                torch.testing.assert_close(mixed.float(), ref, atol=.02, rtol=.02)
+        loss, stats = s.calculate(net, cfg, x, x.roll(-1), .001)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(stats["router_calls"], 2)
+        for name in ["router", "expert_halt_heads", "experts"]:
+            g = sum(p.grad.abs().sum() for k, p in net.named_parameters()
+                    if name in k and p.grad is not None)
+            self.assertTrue(torch.isfinite(g) and g > 0, name)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

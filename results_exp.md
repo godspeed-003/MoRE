@@ -1,5 +1,11 @@
 # results_exp.md — how to read every number this project produces
 
+> **Scope.** The original reference below describes the scalar arithmetic pilot.
+> For language and opdiff-v4 use [the current research summary](RESEARCH_STATE.md).
+> Their primary losses are next-token and masked cross-entropy respectively.
+> The router term uses entropy of the mean probabilities. The hard-load
+> entropy counts actual dispatches. The two measures can diverge.
+
 **What this file is.** One entry per metric that reaches `metrics.json` or the
 results table: what it measures, what value is good, whether higher or lower is
 better, and when it is legitimately `N/A`. It is a reading guide, not a results

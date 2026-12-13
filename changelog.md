@@ -12,7 +12,7 @@ misbehaves or the architecture has to change**.
 3. Check the *Verified by* command still passes before you change anything —
    if it already fails, the regression is in that entry's area, not yours.
 
-Authority order is unchanged: [plan.md](plan.md) →
+Authority order is unchanged: [plan.md](obsolete/plan.md) →
 [updated_rules.md](updated_rules.md) → [updated_objective.md](updated_objective.md)
 → [CLAUDE.md](CLAUDE.md). This file is a record, not a rule.
 
@@ -3699,7 +3699,7 @@ never re-run or deleted, and its numbers are never merged or averaged with
 language numbers (`TASKS_LANGUAGE.md` T-L10.2, T-LX.2). The two are separate
 studies that share one codebase.
 
-The plan is [plan_language.md](plan_language.md); the resumable ledger and resume
+The plan is [plan_language.md](obsolete/plan_language.md); the resumable ledger and resume
 point is [TASKS_LANGUAGE.md](TASKS_LANGUAGE.md).
 
 ## T-L0.1 — CUDA interpreter, because the documented one does not exist here
@@ -11311,3 +11311,90 @@ and their replacements); `paper/common/01_intro.tex` (TMLR Related Work);
 `paper/tmlr_submission/main.tex` (layout block, `\colfigwidth`,
 `\depthfigwidth`, `\dispsize`); `paper/tmlr_submission/VERIFY_BEFORE_SUBMIT.md`
 (measured counts and the lever order for the next cut).
+
+## T-DOC.1 — IJCNN research state and evidence audit (2026-12-13)
+
+Reviewed main at `9bf464d` and the external IEEE draft `ijcnn/paper/main.tex`
+plus its six inputs. Added [RESEARCH_STATE.md](RESEARCH_STATE.md) and
+[IJCNN_AUDIT.md](IJCNN_AUDIT.md), updated the README, architecture and
+opdiff references, and marked the two handoffs and the tracked 35/45
+pause note as historical. The two full studies and subset sweep are
+complete. The paper, protocol files, training code, runs and generated
+results are unchanged.
+
+**Verification.** Followed `results/language/results.json:admitted_runs`,
+`results/opdiff/summary.json:arms.*.runs` and
+`results/language/subset_sweep.json:arms.*.*.per_seed` to 75 distinct
+completed runs. Recomputed config hashes excluding logging/provenance,
+checked one config per arm and scale modulo the two subset seeds,
+recomputed final CE means and sample SDs and checked the three language
+quality tests over 252 partitions. Recovered the pilot metrics for all
+15 runs at `f75c4f7`. Checked the opdiff manifest's 25 array payload
+digests, split k labels and checkpoint-control margins. The audit
+records the fixed-depth CPU attention experiment. No training or
+correctness gate rerun. The current base Python lacked PyTorch and the
+CUDA environment's training import failed in W&B telemetry, so the CPU
+diagnostic imported only the model and profiler modules.
+
+**Failure tracing.** In `code/flops_accounting.py:profile_arm` the default
+counter omits fused attention. `code/more/model.py:MoREWrapper.forward`
+still runs attention over the full sequence at every live depth. In
+`code/more/engine.py:train`, `depth_dist/*` is training, `val/forced_exit_rate`
+is validation, and `val/avg_recursion_steps` averages N+R. Use actual
+exit histograms or frequency-weighted `recursion/avg_depth_by_op/*` for
+realized N. `code/summarize_lang_subset_sweep.py` lines 301–320 reverse
+the operands relative to the difference heading. These findings are
+documented for the next reporting revision. No generated output was
+edited by hand.
+
+## 2026-12-13 — T-DOC.2 · Archive historical instructions and publish the metrics analysis
+
+See `obsolete/README.md` for the moved sources. Active rules, objectives,
+paper and runs remain in place. `analysis/whitepaper/evidence.py` checks
+the three five-seed matrices against resolved configs and exports, plus
+45 subset proxies. Trace the final vs best split to opdiff MoRE seed 46.
+`recover_routes.py` reconstructs first routes from 20 checkpoints and
+`language_compute.py` replays 15 full validation passes. All recursive
+batches ran seven attention passes. Dense matrix accounting gives 32.7%
+for MoRE/MoR. Check `graphics.py` and `build_paper.py` for the layout.
+Shortened the page 10 caption after its first bounds check failed. Rebuilt
+with zero bounds warnings and checked 15 rendered pages and ZIP contents.
+
+## 2026-12-13 — T-SCALE.1 · Match capacity and prediction counts
+
+`code/more/scale.py` resolves all three architectures from
+`code/config_scale_1p5b.json`. Inspect `ScaleLM` and `parameter_counts` for
+the tied embeddings, removal of the POS probe and unused baseline heads,
+and MoR's 24× FFN. MoE, MoR and MoRE have 1,501,205,760, 1,501,090,565
+and 1,501,274,910 trainable parameters respectively. The matrix also
+checks the match after excluding the embedding tables. The common budget
+is 20 times the MoRE count. `plan`, `tokens_at` and `window` account for
+each short update at the end of a pass. Across five passes this yields
+229,080 updates with 30,025,498,200 targets per arm. Repetition and
+different active compute limit the scaling-law interpretation.
+
+For BF16 check the softmax, sparse accumulation and halt logits in
+`code/more/model.py`. The packed-text path uses autocast, FP32 optimizer
+state and block activation checkpointing. `code/train.py scale` exposes
+the one-arm protocol. `code/more/__init__.py` defers the legacy W&B import.
+The original canonical precision policy is unchanged.
+
+## 2026-12-13 — T-SCALE.2 · Launch and recover a three-model study
+
+`run_scale.py --vm` prepares an isolated environment and dispatches
+`code/more/scale_matrix.py`. Inspect `scale_data.py` for the pinned
+FineWeb-Edu revision, shard digests, content-hash split, GPT-2 packing
+and shard-boundary rollback. `scale.py:restore` restores committed table
+bytes, best state, AdamW moments and RNG. `RunContext.open_log` supports
+appending. Restoring a finished checkpoint after a lost completion record
+consumes zero new updates. Set `resumed_at_update` before the early return.
+
+A clean extraction initially hit `PermissionError: [WinError 5] Access is denied`
+on replacement of `metrics.json`. `scale_data.publish` retries only Windows
+errors 5, 32 and 33 for a bounded interval. The previous file survives a
+persistent failure. The rebuilt 26-file ZIP passed eight CPU tests with
+one GPU-only skip, including exact weight recovery and a simulated crash
+after the final save. Its launcher resumed MoR at step 2 after 11 total
+updates and produced all 15 epoch records. A separate 3.65M-parameter
+BF16 fixture on the laptop resumed MoRE at step 4. No full-scale training
+or A100 timing was performed. See `SCALE_VM.md` for the launch procedure.

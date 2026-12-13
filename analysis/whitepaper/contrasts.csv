@@ -1,0 +1,10 @@
+﻿study,arm_a,arm_b,mean_difference_a_minus_b,exact_p,partitions,scope
+language,MoE,MoR,0.43289619716790195,0.007936507936507936,252,"Holm family A, m=4"
+language,MoE,MoRE,0.31134551887303763,0.007936507936507936,252,"Holm family A, m=4"
+language,MoR,MoRE,-0.12155067829486432,0.007936507936507936,252,"Holm family A, m=4"
+opdiff,MoE,MoR,0.18532277870518823,0.007936507936507936,252,"descriptive, unadjusted"
+opdiff,MoE,MoRE,0.24023170411586764,0.007936507936507936,252,"descriptive, unadjusted"
+opdiff,MoR,MoRE,0.054908925410679404,0.1349206349206349,252,"descriptive, unadjusted"
+pilot,MoE,MoR,0.0005544140006814718,0.007936507936507936,252,"descriptive, unadjusted"
+pilot,MoE,MoRE,7.373933621815376e-05,0.6587301587301587,252,"descriptive, unadjusted"
+pilot,MoR,MoRE,-0.0004806746644633181,0.015873015873015872,252,"descriptive, unadjusted"

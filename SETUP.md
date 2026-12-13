@@ -1,5 +1,8 @@
 # SETUP.md — building the environment for a MoRE **language** run
 
+For the exploratory 1.5B FineWeb-Edu comparison, use the
+[A100 VM guide](SCALE_VM.md). This page covers the original WikiText runs.
+
 Written for the machine that will actually run the canonical matrix (an 8 GB card).
 Everything here has been executed on a 6 GB card; the only expected difference is
 more VRAM headroom, which buys speed rather than a different protocol —
@@ -272,7 +275,7 @@ What a correct start looks like:
 the config resolved differently and the arms are no longer budget-matched — stop and
 report it.
 
-The canonical matrix itself is `--all`, and `HANDOFF.md` is the instructions for it.
+The language matrix is complete. See [the run list](results/language/results.json) and [study status](RESEARCH_STATE.md).
 A hand-written `train.py` command is still possible and still works, but the two
 flags easiest to forget — `--config code/config_language.json` and
 `--experiment_group canonical_lang_b` — fail *quietly*: without the second, the run

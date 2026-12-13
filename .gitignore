@@ -310,3 +310,12 @@ paper/*/main.toc
 
 # T-LA.14: scratch dir for pdftotext page measurement (code/main_content_pages.py)
 build_tmp/
+/tmp/pdfs/
+
+# Scale-study cache and restart state
+/tmp/scale_test_deps/
+/data/scale/
+/runs/scale_*/latest.pt
+/runs/scale_*/*.pt.partial
+/scale-work/
+/.venv-scale/

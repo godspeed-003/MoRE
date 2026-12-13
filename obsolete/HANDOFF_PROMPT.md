@@ -1,5 +1,9 @@
 # The prompt to give Ayan's agent
 
+> **Historical prompt.** The run request below was fulfilled in T-OD.11.
+> The [current study notes](../RESEARCH_STATE.md) link to the completed matrix
+> and its controls. No launch is pending from this handoff.
+
 Copy everything between the two lines. The repository is the brief —
 `HANDOFF.md` is the authority and this prompt is the pointer.
 

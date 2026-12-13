@@ -13,24 +13,46 @@ composes two mechanisms that are normally studied separately:
 The research question is whether the *composition* buys anything that neither
 component gives alone.
 
-> ### The finding
+[Metrics white paper](output/pdf/MoRE_Metrics_White_Paper.pdf) · [Supplement](output/pdf/MoRE_Metrics_Supplement.zip) · [Analysis and metric guide](analysis/whitepaper/README.md)
+
+**Start with [the research summary](RESEARCH_STATE.md)** for the code path,
+the three studies, their controls and the status of older documents. The
+[IJCNN audit](IJCNN_AUDIT.md) checks the draft against saved measurements.
+
+> **On WikiText-103, MoRE lands between MoR and MoE.** In five seeds,
+> validation loss is 3.5154 ± 0.0340 nats/token for MoR, 3.6370 ± 0.0134
+> for MoRE and 3.9483 ± 0.0242 for MoE. MoRE recovers 72% of MoR's gain
+> over MoE. It runs 1.46× as fast as MoR in the
+> [same-device evaluation](results/language/ood_pile_capped.json).
+> The original counter missed attention. With recorded validation schedules
+> and dense attention accounting, MoRE uses 32.7% of MoR’s matrix FLOPs.
 >
-> On WikiText-103 at 5.6 M parameters, **MoRE is the most compute-efficient of the
-> three arms and the least accurate.** Recursion alone (MoR) reaches the lowest
-> validation loss, $3.5154 \pm 0.0340$ nats/token, and the composition (MoRE)
-> reaches $3.6370 \pm 0.0134$, against MoE's $3.9483 \pm 0.0242$ --- all three
-> gaps at the exact randomisation test's resolution floor of $p = 0.00794$. But
-> MoRE buys $72\%$ of recursion's quality gain for $25\%$ of its inference
-> compute, and the best quality-per-FLOPs of any arm on every metric.
->
-> **What we could not show.** The recursion budget saturates at this scale: mean
-> depth is $6.96$ of $T=7$ for MoRE and $6.73$ for MoR, with $97.3\%$ and $81.2\%$
-> of tokens halting at the ceiling. The architecture supports adaptive depth; these
-> runs cannot demonstrate that it is used. Whether that is a property of the
-> architecture or of the scale is not established here.
->
-> Full evidence, and the limits on every claim above:
-> **[results/language/results.md](results/language/results.md)**.
+> MoRE reaches the seven-step cap on 98.1% of validation positions.
+> Forcing every token to seven steps and using the last state costs
+> 0.060 nats for MoRE and 1.471 for MoR. The control changes both the
+> schedule and the output mixture. See the
+> [language results](results/language/results.json).
+
+### Run the exploratory 1.5B comparison on one A100
+
+Use the [portable VM package](output/MoRE_1p5B_VM.zip) or this checkout.
+The [VM guide](SCALE_VM.md) covers hardware, disk space, licenses, recovery
+and cost estimates. From the package root on the VM, start or resume with
+
+```bash
+python3 run_scale.py --vm --work-dir /mnt/persistent/more-scale
+```
+
+The launcher installs dependencies, prepares a shared FineWeb-Edu split
+once and trains MoE, MoR and MoRE sequentially for five epochs each.
+The trainable parameter counts differ by at most 0.0123%. Each model sees
+6,005,099,640 targets per epoch, or 30,025,498,200 predictions in total.
+Five passes over the same corpus make the 20-token scaling rule a budget
+estimate. This protocol has only been exercised on small fixtures.
+
+With PyTorch, NumPy and filelock installed, use `python run_scale.py --plan`
+for metadata-only counts or `python run_scale.py --smoke` for a tiny
+offline CPU run. The earlier studies below retain their original settings.
 
 ### Three tasks, one engine
 
@@ -38,8 +60,8 @@ The repository runs the same engine on three tasks, selected by one field:
 
 | `task` | data | target | status |
 | :--- | :--- | :--- | :--- |
-| `language` | WikiText-103, BPE-8192, packed to 256 tokens | next token, **per-token cross-entropy in nats** | **canonical matrix complete** (15 runs, 5 seeds x 3 arms) --- **the submitted paper's first result** |
-| `opdiff` | `opdiff-v4`, 294,000 rows, 7 operation groups | eight result digits, **digit cross-entropy** | **the submitted paper's second result** (15 runs, 5 seeds x 3 arms, 3 epochs); `exploratory` --- the protocol is deliberately unfrozen |
+| `language` | WikiText-103, BPE-8192, packed to 256 tokens | next-token cross-entropy | canonical matrix complete, 15 runs |
+| `opdiff` | `opdiff-v4`, 294,000 training rows, 7 groups | masked CE over eight digits and EOS per example | exploratory matrix complete, 15 runs with an unfrozen protocol |
 | `arithmetic` (default) | synthetic `more6-v1`, 70,000 programs | one regressed scalar, **mean squared error** | historical pilot --- **design superseded**, retained as provenance |
 
 **`more6-v1` was the pilot, and its design is not the one the paper uses.** It
@@ -49,33 +71,25 @@ in *behaviour* by a policy that ignores its input. Three design choices made tha
 task a weak instrument: a single scalar target gives one error signal per example
 and saturates; difficulty was hand-authored rather than supplied by the data; and
 a `family_cls = 0.5` term put the operation-family labels directly into the
-training objective, so its routing metrics were partly supervised. The code, data
-and results are kept because they are the provenance of the language study and
-because the 356-check correctness gate measures the arithmetic engine, which the
-other two tasks reuse unchanged.
+training objective, so the router could benefit indirectly from supervision.
+The 356-check CPU baseline covers the pilot engine. The historical run
+records and reports are available in Git at `f75c4f7`.
 
-**`opdiff-v4` fixes all three.** It scores eight digits per row, exposes the
-iteration count `k` as an external difficulty dial, and refuses any non-zero
-`family_cls` (the head is detached), so its routing metrics are emergent. On it
-the ordering is the opposite one: MoRE 0.190, MoR 0.245, MoE 0.430 digit
-cross-entropy. Full evidence and admissibility:
-**[results/opdiff/results.md](results/opdiff/results.md)**.
+**Opdiff-v4** scores 16 examples per row, exposes the iteration count as
+a difficulty variable and disables family supervision. MoRE has the lowest
+mean validation CE. Its gap to MoR remains unresolved at five seeds.
+See the [opdiff measurements](results/opdiff/summary.json) and
+[forced-depth comparison](results/opdiff/depth_control.md).
 
-**The three primary metrics---MSE, token cross-entropy and digit
-cross-entropy---may never appear in one table** ([CLAUDE.md](CLAUDE.md) 6), and
-the exporter refuses to combine them. Absence of a `task` key **means
-arithmetic**: that is what keeps all 15 published pilot `config_hash` values, and
-therefore every canonical run's identity, unchanged by the later work.
+Keep the three primary metrics in separate tables. An absent `task` selects
+arithmetic and preserves the original pilot configuration hashes.
 
-
-The language quickstart is §6; the corpus is §3b. If you are here to *run* the
-language matrix, read [SETUP.md](SETUP.md) then `HANDOFF.md` instead —
-they are written for that job and this file is not.
-
+For language use §3b, §6 and [SETUP.md](SETUP.md). The handoff documents
+belong to the completed opdiff matrix.
 
 ---
 
-## 1. Results in short
+## 1. Results in short for the historical scalar pilot
 
 Five seeds (42–46), 50 epochs, matched ~3.2 M parameters, synthetic `more6-v1`
 arithmetic task. Primary metric is last-epoch validation **task** loss — never
@@ -135,12 +149,13 @@ the verdict.
 
 ## 2. Architecture
 
-One training system with an explicit `--architecture {moe,mor,more}` switch — not
-three codebases. All three modes instantiate the same `MoREModel`; the mode only sets
-`num_experts`, `max_depth` and `adaptive_halting`. That is what makes the comparison a
-comparison of *mechanisms* rather than of implementations.
+One training system instantiates `MoREModel` in all three modes.
+`apply_architecture` sets expert count, FFN width, depth, relevant loss
+weights and routing persistence. For the current attention-based tasks see
+[ARCHITECTURE.md §4a](ARCHITECTURE.md) and [the execution path](RESEARCH_STATE.md).
 
-**The data path.** One block, three heads; only the regression head is the objective.
+**The pilot data path** uses a regression head for the primary metric
+and a family classification loss during training.
 
 ```mermaid
 flowchart TB
@@ -336,9 +351,8 @@ evaluated on validation:
 
 `primary_metric_floor = 4.984947` is the one that counts, and each run records its own
 margin over it; the exporter re-derives that margin and refuses the export if it does
-not reproduce. The dev corpus's floor is 5.398304 — a 0.41 nat gap, **larger than any
-architecture difference this study can resolve**, which is precisely why a dev-corpus
-number may never sit in a canonical table.
+not reproduce. The dev corpus's floor is 5.398304, about 0.41 nats higher.
+Development runs belong in a separate comparison.
 
 **Six POS families, and they are a prior rather than ground truth** — this is the most
 important caveat on this page for reading any language routing number.
@@ -382,7 +396,10 @@ against a curriculum that does not exist.
 
 ---
 
-## 4. Experiments conducted
+## 4. Experiments conducted on the historical pilot
+
+The paths in this table refer to `f75c4f7`, before the T-OD.1 cleanup.
+See [the research summary](RESEARCH_STATE.md) for the later studies.
 
 | experiment | arms | seeds | epochs | status | artifact |
 | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -451,42 +468,37 @@ and spending it would change every canonical run's identity.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **read first** — orientation, the one-engine/three-modes design, data contract, gate status |
 | [CLAUDE.md](CLAUDE.md) | operating rules: terminology, hard architectural constraints, metric rules, outcome honesty |
 | `code/more/` | the implementation (`config`, `families`, `data`, `model`, `metrics`, `engine`, `run_context`) |
-| `code/canonical_spec.json` | the single frozen definition of "canonical"; the guard refuses any run that deviates |
+| `code/canonical_spec.json` | frozen specification for the scalar pilot, group `canonical_phase_b` |
 | `code/canonical_spec_language.json` | the same guard for `task = language` — separate file, separate group `canonical_lang_b` |
 | `code/canonical_spec_opdiff.json` | the same guard for `task = opdiff` — **deliberately unfrozen** (every enforced field null), so the guard refuses an opdiff canonical claim and every opdiff run is `exploratory` |
 | `code/config_opdiff.json` | the defaults file for `task = opdiff`; the `config.json` / `config_language.json` counterpart |
 | `code/run_opdiff_matrix.py` | the opdiff matrix driver: preflight, pilot, skip-completed, stop-at-first-failure |
-| `code/summarize_opdiff_matrix.py` | the only aggregation command for the opdiff task; refuses to mix dataset versions or config hashes |
+| `code/summarize_opdiff_matrix.py` | opdiff aggregation with dataset and seed-independent configuration checks |
 | `data/` | the arithmetic dataset the engine's default config points at (`train`/`val`/`test.jsonl`, used by the correctness suite's smoke runs) plus the `dummy-*.jsonl` fixtures and `dataset_meta.json` |
 | `data/lang/<corpus>/` | the language corpora as frozen `.npy` arrays plus their own `dataset_meta.json`; `wikitext-103` is canonical, `wikitext-2` is dev-only |
 | [SETUP.md](SETUP.md) | clone-to-first-run setup for a MoRE **language** run |
-| `results/flops_language.json` | the FLOPs accounting read by the paper's efficiency table |
-| `results/language/` | the same artifacts for the language task, written only by `export_results.py --task language` |
-| `runs/<experiment_id>/` | per-run outputs only — config, resolved config, metrics, TSV, held-out depth sidecar; checkpoints and stdout are untracked |
-| `make_opdiff_dataset_v3.py` | generator for the opdiff_v3 dataset (7 expert groups, 25 operations, 384-token rows, a binary iteration-count slot for the F operation, and two held-out splits); writes `opdiff_v3/` + `opdiff_v3_smoke/`, both gitignored |
-| [OPDIFF_DATASET.md](OPDIFF_DATASET.md) | the opdiff dataset explained: the row layout, the k slot, the loss mask, the per-row labels, the F_k difficulty dial, and the two OOD splits |
-| [HANDOFF.md](HANDOFF.md) | the opdiff matrix brief for the co-author's agent: machine, dataset, preflight, pilot, acceptance checks, aggregation, never-change list |
-| [HANDOFF_PROMPT.md](HANDOFF_PROMPT.md) | the prompt to give that agent: the pointer, the interpreter, the GPU, the command order, and what to report back |
+| `results/flops_language.json` | original FLOP estimate with the attention omission documented in [the audit](IJCNN_AUDIT.md) |
+| `results/language/` | canonical export, auxiliary evaluations and separate subset sweep |
+| `results/opdiff/` | exploratory matrix summary and best-checkpoint depth controls |
+| `runs/<experiment_id>/` | per-run configurations, metrics, epoch logs and selected checkpoints |
+| [make_opdiff_dataset_v4.py](make_opdiff_dataset_v4.py) | current generator. The v3 generator preserves the earlier F operation |
+| [OPDIFF_DATASET.md](OPDIFF_DATASET.md) | packing, labels, iteration counts and loss mask |
+| [HANDOFF.md](obsolete/HANDOFF.md) and [HANDOFF_PROMPT.md](obsolete/HANDOFF_PROMPT.md) | historical opdiff launch instructions |
 
 There is deliberately no `moe/` or `mor/` folder: one training system with an explicit
-`--architecture {moe,mor,more}` mode, per [plan.md](plan.md) §9.
+`--architecture {moe,mor,more}` mode, per [plan.md](obsolete/plan.md) §9.
 
-Checkpoints are generally not in version control (`.gitignore`): the citable record
-of a run is its provenance and metric files, and a checkpoint is regenerable from its
-own recorded config. **The exception is the canonical language matrix** — the 15
-`runs/langB_*/checkpoint.pt` files (5 seeds × MoE/MoR/MoRE) are force-added, because
-every checkpoint-based evaluation (held-out test split, OOD, BLiMP, EWoK,
-difficulty-stratified loss, the dynamic and subspace probes) depends on those weights
-and re-training them costs GPU-hours. Those 15 are what a reviewer can re-evaluate
-from a clean clone without training anything.
+Git tracks the 15 admitted language checkpoints and the 15 opdiff-v4 matrix
+checkpoints. The 45 subset runs retain metrics and depth-control outputs
+without tracked weights. Checkpoint evaluation also requires the relevant
+dataset arrays.
 
 ---
 
 ## 6. Getting started
 
-Environment — two interpreters, because the correctness gates and the training runs
-have different needs. Anaconda base does not have torch; see
-`ENVIRONMENT.md` for how both were built and what is pinned.
+See [SETUP.md](SETUP.md) for the original gate and training environments
+and [the review](RESEARCH_STATE.md) for the local dependency check.
 
 ```bash
 # correctness gates (CPU is enough, and it is what the gate counts were measured on)
@@ -517,29 +529,13 @@ the close of the arithmetic study, +6 from two suite defects fixed in T-L0.3):
 python run_correctness_suite.py
 ```
 
-Regenerate every derived results artifact:
+For the historical scalar report and ablations, read the pre-cleanup records
+from any directory in the checkout. The pilot runs and `automated/` were
+removed from `main` in T-OD.1.
 
 ```bash
-python export_results.py
-```
-
-The exporter admits runs on **provenance fields only**, never on directory names. It
-currently admits 15 of 129 directories and records a reason for each refusal — a
-refusal is the tool working, not an error to route around.
-
-Reproduce the depth null model, the offline held-out depth metrics, and the ablation
-matrix:
-
-```bash
-python depth_null_model.py
-```
-
-```bash
-python eval_val_depth.py --glob 'phaseB_*'
-```
-
-```bash
-python ../automated/phase10_ablations.py --report-only
+git show f75c4f7:results/results.md
+git show f75c4f7:automated/phase10_ablations_result.json
 ```
 
 ### Running the language task
@@ -616,14 +612,13 @@ hyperparameters:
 python train.py --config config_language.json --task language --architecture more --seed 42
 ```
 
-The language protocol is frozen (3 epochs, batch 48, seq_len 256, lr 1e-3) and is not a
-tuning surface — `HANDOFF.md` §"Why nothing here is tunable" gives the reason for each
-field.
+The language protocol is frozen (3 epochs, batch 48, seq_len 256, lr 1e-3).
+[The language spec](code/canonical_spec_language.json) records the reasoning
+in `frozen_by`.
 
-**Step 5 — export.** `--task language` is what selects the language spec, the
-`canonical_lang_b` group and the nats-based derived columns. **Without it you get the
-arithmetic matrix**, which is 15 rows of mean squared error under a heading that looks
-like your result.
+**Step 5 — export.** Use `--task language` for the language spec,
+`canonical_lang_b` and nats-based derived columns. The default selects
+the historical arithmetic task.
 
 ```bash
 .venv_cuda/Scripts/python.exe code/export_results.py --task language

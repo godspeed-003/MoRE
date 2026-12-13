@@ -30,7 +30,14 @@ from .data import MoREDataset
 # `more.lang_families` by name; see that module's `_ARITHMETIC_ONLY`.
 from .lang_data import MoRELanguageDataset, TRAIN_SPLIT_VERSION
 from .model import MoEBlock, MoREWrapper, MoREModel
-from .engine import train
+# Planning and pretraining on packed text do not need optional W&B imports.
+def __getattr__(name):
+    if name == "train":
+        from .engine import train
+        return train
+    raise AttributeError(name)
+
+
 from .run_context import RunContext, resolve_overrides, ProxyGuardError
 from .seeding import (seed_everything, apply_seeding, resolve_effective_seed,
                       make_generator, seed_worker, CANONICAL_SEED_SET)

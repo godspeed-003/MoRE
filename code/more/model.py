@@ -329,7 +329,7 @@ class MoEBlock(nn.Module):
                     scale = self.current_router_noise_scale()
                 noise         = torch.randn_like(router_logits) * scale
                 router_logits = router_logits + noise
-            router_probs = F.softmax(router_logits, dim=-1)     # [N, E]
+            router_probs = F.softmax(router_logits.to(x.dtype), dim=-1)     # [N, E]
             expert_idx   = torch.argmax(router_probs, dim=-1)   # [N]
             gate         = None                                 # set per mode below
         else:
@@ -383,7 +383,8 @@ class MoEBlock(nn.Module):
                 sel = (expert_idx == e).nonzero(as_tuple=True)[0]
                 if sel.numel() == 0:
                     continue                      # expert not called this batch
-                out.index_add_(0, sel, self.experts[e](x[sel]))
+                # Autocast FFNs may return bf16 into an fp32 residual.
+                out.index_add_(0, sel, self.experts[e](x[sel]).to(out.dtype))
             out = out * gate.unsqueeze(-1)
         else:
             # "MoRE - Dense Routing Ablation" ONLY (updated_rules.md 1.1,
@@ -975,7 +976,7 @@ class MoREWrapper(nn.Module):
                 emask = (expert_idx == e)
                 if emask.any():
                     halt_logits = halt_logits.clone()
-                    halt_logits[emask] = halt_head(updated[emask]).squeeze(-1)
+                    halt_logits[emask] = halt_head(updated[emask]).squeeze(-1).to(halt_logits.dtype)
             halt_probs = torch.sigmoid(halt_logits)                 # [N_active]
 
             cum_active = halting_prob[active_positions]             # [N_active]

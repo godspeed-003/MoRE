@@ -1,6 +1,6 @@
 # TASKS.md — MoRE Execution Task List
 
-Derived from [plan.md](plan.md), constrained by [updated_rules.md](updated_rules.md)
+Derived from [plan.md](obsolete/plan.md), constrained by [updated_rules.md](updated_rules.md)
 and [updated_objective.md](updated_objective.md). Operating rules: [CLAUDE.md](CLAUDE.md).
 
 > **Tooling note.** A `TaskCreate` function is not available in this
@@ -2508,7 +2508,36 @@ the co-author's agent. Not part of `plan.md` §0–11. Companion paper task:
   waiting to be cited. `SUBSET_SWEEP_STATE.md` is a live scratchpad, also not
   committed (it records the state at a stop, so it is stale by construction).
 
+## Documentation review for the IJCNN draft
+
+- [x] **T-DOC.1 Reconcile the studies and identify stale instructions (2026-12-13).**
+  **Verify** the primary means and sample SDs from the named run lists,
+  recover the scalar pilot in history, distinguish ACT cost from realized
+  depth, check the data split and test the profiler's attention coverage.
+  **Evidence** in [RESEARCH_STATE.md](RESEARCH_STATE.md) and
+  [IJCNN_AUDIT.md](IJCNN_AUDIT.md). Checked 15 language, 15 opdiff-v4,
+  45 subset and 15 historical pilot losses. The handoffs and the tracked
+  pause note are historical. The draft's exact compute multipliers remain
+  open. T11.4 remains a separate human review.
+
 ---
+
+- [x] **T-DOC.2** Archive the five completed plan/handoff/pause documents and six loose predecessors. Verify the 45 study records, 45 separate proxies, 20 first-route checkpoint reconstructions and 15 language validation replays. Render and inspect [all 15 pages](output/pdf/MoRE_Metrics_White_Paper.pdf) and verify the ZIP against [the supplement](analysis/whitepaper/README.md). The dense attention ratio supersedes the open estimate in T-DOC.1.
+
+## Exploratory 1.5B language study
+
+- [x] **T-SCALE.1** Implement a shared, parameter-matched five-epoch schedule
+  for MoE, MoR and MoRE. **Evidence** in `code/test_scale.py` and
+  [SCALE_VM.md](SCALE_VM.md). Metadata counts range from 1,501,090,565
+  to 1,501,274,910. Each epoch ends with a 35,960-target update. The
+  full schedule assigns 30,025,498,200 predictions to each model.
+- [x] **T-SCALE.2** Package the VM launcher and verify interruption recovery.
+  **Evidence** from a clean extraction of [the ZIP](output/MoRE_1p5B_VM.zip).
+  Eight CPU tests passed, the CUDA-only test skipped, and the offline
+  launcher completed 15 epoch rows across a stop after update 11 and a
+  restart. A separate BF16 smoke on the 3050 resumed MoRE at update 4.
+- [ ] **T-SCALE.3** Measure A100 memory and throughput per architecture
+  and train on the full packed corpus when the VM is available.
 
 ## Standing constraints (apply to every task above)
 - Primary metric is **validation task loss**, never `total_loss`.

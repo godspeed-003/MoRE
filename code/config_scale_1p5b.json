@@ -1,0 +1,40 @@
+{
+  "protocol": "scale_language_v2",
+  "architecture": "more",
+  "model": {
+    "d_model": 2304,
+    "n_heads": 18,
+    "num_blocks": 5,
+    "num_experts": 6,
+    "ffn_mult": 4,
+    "max_depth": 7,
+    "dropout": 0
+  },
+  "data": {
+    "seq_len": 2048,
+    "vocab_size": 50257,
+    "validation_tokens": 1048576
+  },
+  "training": {
+    "epochs": 5,
+    "tokens_per_parameter": 20,
+    "precision": "bf16",
+    "micro_batch": 1,
+    "accumulation": 64,
+    "checkpoint_blocks": true,
+    "lr": 0.00025,
+    "min_lr": 0.000025,
+    "warmup_updates": 2000,
+    "weight_decay": 0.1,
+    "grad_clip": 1,
+    "eval_every": 1000,
+    "save_every": 500,
+    "log_every": 10,
+    "deterministic": false
+  },
+  "loss_weights": {
+    "routing_balance": 0.001,
+    "halting": 0.001,
+    "halting_warmup_fraction": 0.2
+  }
+}

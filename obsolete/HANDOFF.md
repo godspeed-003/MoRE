@@ -1,5 +1,10 @@
 # HANDOFF.md — the opdiff matrix, for an agent with no other context
 
+> **Historical handoff.** T-OD.11 completed all 15 opdiff-v4 runs.
+> The launch sequence and time estimates below describe that experiment.
+> Read [the final run list](../results/opdiff/summary.json) and [current study notes](../RESEARCH_STATE.md)
+> before interpreting the results. Both held-out k splits exceed the v4 training range.
+
 **What this is.** The third experimental study of this repository, on a new
 dataset: `opdiff` — rows of 16 packed 24-token arithmetic examples, 25
 operations (one of them with a *dial*: an iteration count written in binary in
@@ -27,7 +32,7 @@ two sets are two experiments. The port's operation axis covers both datasets'
 k values, so an older run directory is still readable and aggregable — on its
 own.
 
-**The dataset itself is explained in [OPDIFF_DATASET.md](OPDIFF_DATASET.md).**
+**The dataset itself is explained in [OPDIFF_DATASET.md](../OPDIFF_DATASET.md).**
 Read §2 of that file before interpreting any number that comes out of a run:
 it defines the row layout, the k slot, the loss mask, the per-row labels and
 the two OOD splits.
@@ -108,7 +113,7 @@ applied k times: one iteration is a 256-case per-digit table
 4.3e9 state space (so it cannot be memorised or shortcut), and the
 eight digits update in parallel, so one iteration costs about one
 layer and the dial spans the depth budget. See
-[OPDIFF_DATASET.md](OPDIFF_DATASET.md) for the full argument;
+[OPDIFF_DATASET.md](../OPDIFF_DATASET.md) for the full argument;
 `make_opdiff_dataset_v3.py` is kept because the measurement on it is
 what justifies the change.
 ```
@@ -146,7 +151,7 @@ applied k times: one iteration is a 256-case per-digit table
 4.3e9 state space (so it cannot be memorised or shortcut), and the
 eight digits update in parallel, so one iteration costs about one
 layer and the dial spans the depth budget. See
-[OPDIFF_DATASET.md](OPDIFF_DATASET.md) for the full argument;
+[OPDIFF_DATASET.md](../OPDIFF_DATASET.md) for the full argument;
 `make_opdiff_dataset_v3.py` is kept because the measurement on it is
 what justifies the change.
 ```
@@ -506,7 +511,7 @@ applied k times: one iteration is a 256-case per-digit table
 4.3e9 state space (so it cannot be memorised or shortcut), and the
 eight digits update in parallel, so one iteration costs about one
 layer and the dial spans the depth budget. See
-[OPDIFF_DATASET.md](OPDIFF_DATASET.md) for the full argument;
+[OPDIFF_DATASET.md](../OPDIFF_DATASET.md) for the full argument;
 `make_opdiff_dataset_v3.py` is kept because the measurement on it is
 what justifies the change.
 $PY make_opdiff_dataset_v3.py --out opdiff_v4_smoke --train_rows_per_group 512 --eval_rows_per_group 128 --ood_rows_per_k 128
@@ -524,7 +529,7 @@ applied k times: one iteration is a 256-case per-digit table
 4.3e9 state space (so it cannot be memorised or shortcut), and the
 eight digits update in parallel, so one iteration costs about one
 layer and the dial spans the depth budget. See
-[OPDIFF_DATASET.md](OPDIFF_DATASET.md) for the full argument;
+[OPDIFF_DATASET.md](../OPDIFF_DATASET.md) for the full argument;
 `make_opdiff_dataset_v3.py` is kept because the measurement on it is
 what justifies the change.
 

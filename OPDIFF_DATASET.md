@@ -16,9 +16,9 @@ python make_opdiff_dataset_v4.py --out opdiff_v4_smoke --train_rows_per_group 64
 
 ## Row design
 
-**Row:** 16 packed examples of 24 tokens each, so **384 tokens per row**. The
-examples are independent of each other — there is no cross-example structure
-to exploit, and the model cannot read one example's answer out of another's.
+**Row.** Each row packs 16 examples of 24 tokens each, or **384 tokens**.
+Causal attention spans the whole row. A later example can attend to earlier
+examples in the same group, including their answer tokens.
 
 **One example (24 tokens, the same layout for every operation):**
 
@@ -74,7 +74,7 @@ Each split has these files:
 |---|---|
 | `*_x.npy` | the tokens, shape `(rows, 384)`, uint8 |
 | `*_group.npy` | the expert group, 1 to 7 |
-| `*_diff.npy` | a **nominal** difficulty. 1–6 for E1–E6. `7 + log2(k)` for F_k, and 9 for GCD. The OOD rows get `7 + log2(k)` as well: 8.58 (k=3), 9.58 (k=6), 10.17 (k=9), 10.46 (k=11), 10.81 (k=14) in the v3 design. **Overwrite these with your calibrated ranking once your dense baselines are done.** |
+| `*_diff.npy` | Nominal difficulty of 1–6 for E1–E6, 9 for GCD and `7 + log2(k)` for F. No supervised depth target was used. |
 | `*_k.npy` | the exact iteration count `k` of the row, 0 when the row is not an F row. This is the label the compute-versus-k analysis is read against. |
 | `*_sub.npy` | the op token for E7 and OOD rows, −1 otherwise |
 
@@ -87,24 +87,13 @@ The token vocabulary is **37**: SEP 0, EOS 1, NULL 2, the 16 hex digits
 
 **The v3 design (kept for the record).** `f(x) = (x² + 12345) mod 4294967291`
 on a 32-bit `x = A‖B`, applied k times. The answer is the final x as eight hex
-digits. It was a clean dial: the input format and the output length are
-identical for every k, only the op token and the number of sequential steps
-change, and squaring plus a modulus by a prime is nonlinear so the model
-cannot skip steps.
+digits. All counts share one F token. The five binary slots carry k.
 
 **Why it had to change.** The first full-scale run (MoR at ffn_mult 4, the
 full 294,000-row dataset, 3 epochs = 18,375 optimizer steps) measured the F
-rows at **0.161–0.172 per-digit accuracy and 0.0 per-example exact match for
-EVERY k — including k = 1** — while the other six groups reached 0.850
-per-digit accuracy. So the F operation was not "hard at high k": it was not
-learned AT ALL, at any k. The reason is the data, not the architecture: one
-iteration of a 32-bit modular squaring is a 32×32-bit multiplication, and
-learning a 32-bit multiplication from data is a known-hard problem for a
-transformer without chain of thought. The failure is flat in k because there
-is no gradient signal in those rows at all. **A difficulty dial whose dial is
-stuck at zero cannot be measured**, so the operation had to change. A dense
-reference (one block, no routing, no recursion) is what confirms that this is
-the data and not the architecture.
+rows near chance on scored tokens with zero exact match even at k = 1.
+That made v3 unsuitable for separating failure to learn one iteration from
+failure to compose several. See T-OD.9–10 in [changelog.md](changelog.md).
 
 **The v4 design.** The F operation is a per-nibble nonlinear recurrence over
 the eight nibbles of the state `x = A‖B`:
@@ -113,42 +102,29 @@ the eight nibbles of the state `x = A‖B`:
 d'_i = ((d_i XOR d_{(i+1) mod 8}) + 3) mod 16        (one iteration, i = 0..7)
 ```
 
-applied k times, with the answer being the state after k iterations. It has the
-three properties the study needs:
+applied k times. Each output nibble depends on two previous nibbles, a
+256-case lookup for one iteration. The design aimed to make one iteration
+learnable and to test whether depth grows with k. It does not establish
+a lower bound of one network layer per iteration. The measured MoRE depth
+varies little across the four seen k values.
 
-1. **One iteration is LEARNABLE.** Each output digit is a function of two
-   *input* digits and a constant — a 256-case table, the size of "learn the
-   addition of two 4-bit numbers", which transformers do learn. The state space
-   is 16⁸ = 4.3 × 10⁹, so the operation cannot be memorised.
-2. **The k-fold composition is NOT SHORTCUT-ABLE.** XOR is nonlinear over
-   Z₁₆ and the digit additions carry, so there is no closed form and no small
-   algebraic form; the composed map is a fixed function on 4.3 × 10⁹ states,
-   far too large to memorise. A model that wants the answer for a given k has
-   to UNROLL.
-3. **One iteration costs roughly ONE LAYER**, because the eight digits update
-   in PARALLEL (every `d'_i` depends only on the previous state). So k
-   iterations need about k layers, and **the dial spans the model's depth
-   budget instead of overshooting it** — which is why the k lists are set from
-   the MEASURED frontier rather than from a guess.
-
-Everything else survives the change: the token layout, the loss mask, the
-vocabulary, the operation tokens, the seven groups, the E7 structure, the
-split definitions, the per-row label files, and the operation-instance axis
-the code publishes (one entry per (operation, k), so the per-k depth table
-and the compute-versus-k analysis are unchanged).
+The layout, loss mask, vocabulary, operation tokens, groups and label files
+retain the v3 schema. The recurrence and the k lists changed. The loader
+supports both versions. Evaluate each version separately.
 
 ---
 
 ## The OOD part — and the problem with it
 
-OOD means out-of-distribution. The training set has only the trained k values;
-the held-out ones are split into two parts, and they are TWO DIFFERENT
-QUESTIONS, which is why they are two splits:
+The v4 matrix trained on **k = 1, 2, 3, 4**. The split names are inherited
+from an earlier design. **Both held-out splits are beyond the training
+range** in this study. See [the generator](make_opdiff_dataset_v4.py)
+and `opdiff_v4/meta.json`.
 
-| split | what it asks |
+| split | iteration counts |
 |---|---|
-| `ood_interp` | a k INSIDE the trained range that was never seen. The model has to read a composition out of the k slot and apply it — the bit patterns overlap with trained ones, so the answer is inferable. This is the realistic target and the stronger claim. |
-| `ood_extrap` | a k BEYOND the trained range. Harder, because the high bit appeared only alone (in k = 16) during training. Treat it as a stretch result. The baselines will probably fail here too, so it shows a gap even if you do not fully succeed. |
+| `ood_interp` | k = 5, the first length beyond the training range |
+| `ood_extrap` | k = 6 and 7 |
 
 **The flaw in the FIRST version of this split, and why it is not repeated
 here.** v2 gave F3, F6 and F12 their own operation tokens. A token that never
@@ -160,22 +136,17 @@ from "the model cannot do F at all". **In v3 and v4 there is ONE F operation
 token and k is written out in the input**, so a held-out k is inferable from
 trained tokens and the test is of a real capability.
 
-**The claim this supports:** on unseen k, the model gives the right answers and
-spends compute that scales with k.
+**Observed result.** All arms scored near the 1/6 reference for random
+digits and correct EOS on unseen k. Exact match was effectively zero.
+See [the study summary](RESEARCH_STATE.md) and [audit](IJCNN_AUDIT.md).
 
 **Caveats, and what to do about them.**
 
-- *Learning k is part of the task.* The model has to learn what the binary slot
-  means from the trained k values. **If it fails on ood_interp, check whether
-  it also fails on the SEEN k values before blaming your architecture.** The
-  run publishes the per-k accuracy and the per-k exact match on the
-  validation split (`val/accuracy_by_op/F<k>`,
-  `val/exact_match_by_op/F<k>`) precisely so that comparison is one lookup:
-  if the seen F rows are also unsolved, the architecture is not what is
-  failing.
-- *High k may be too hard for any model.* The dense calibration measures
-  where that point is. If the frontier sits below the trained k values, the
-  k lists have to shrink — they are constants at the top of the generator.
+Read `val/accuracy_by_op/F<k>` and `val/exact_match_by_op/F<k>` for the
+seen F examples before interpreting the held-out F-only splits. The overall
+validation loss also covers the other operations. T-OD.10 dropped the
+planned all-k calibration. A failure at the unseen counts alone cannot
+identify whether the difficulty is reading k or carrying out the recurrence.
 
 ---
 
@@ -189,10 +160,10 @@ Full generation (`--train_rows_per_group 42000 --eval_rows_per_group 1000
 | train | 294,000 | 42,000 rows per group × 7 groups |
 | val | 7,000 | 1,000 per group, disjoint inputs from train |
 | test | 7,000 | 1,000 per group, disjoint from train and val |
-| ood_interp | 1,000 per held-out k | all group E7 |
-| ood_extrap | 1,000 per held-out k | all group E7 |
+| ood_interp | 1,000 | E7, k=5 |
+| ood_extrap | 2,000 total | 1,000 each for k=6 and k=7 |
 
-- **112,896,000 training tokens** (294,000 × 384) — a little above WikiText-103.
+- **112,896,000 training tokens** (294,000 × 384), below WikiText-103's 134.7M.
 - **vocabulary 37**, row length 384, example length 24, 16 examples per row.
 - Generation takes about 10 seconds.
 - 144 scored positions per row (9 per example × 16 examples).

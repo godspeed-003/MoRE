@@ -1,5 +1,20 @@
 # ARCHITECTURE.md — MoRE codebase orientation
 
+For the current experiments, read [RESEARCH_STATE.md](RESEARCH_STATE.md).
+§4a covers the three tasks. The early configuration tables and historical
+gate runs describe the scalar pilot. [IJCNN_AUDIT.md](IJCNN_AUDIT.md)
+explains the paper's depth, timing and FLOP measurements.
+
+The separate [1.5B language protocol](SCALE_VM.md) is exploratory.
+`run_scale.py` calls `code/more/scale_matrix.py` to compare three
+architectures sequentially. Each uses the same packed streams from
+`scale_data.py` and the same token-based training loop in `scale.py`.
+`ScaleLM` reuses the causal blocks in `model.py`, drops the POS probe,
+removes MoE halt heads and replaces MoR's one-choice router with a
+constant. `code/test_scale.py` checks parameter counts, causality,
+checkpointing and recovery. The historical task configurations and
+existing canonical result groups are separate from this comparison.
+
 **Audience:** an agent or human opening this repository for the first time.
 **Purpose:** what the code *is* and *why it is shaped this way*, so you don't
 "fix" a deliberate decision.
@@ -8,7 +23,7 @@ This file describes **structure**. It does not override:
 
 | Document | Authority |
 |---|---|
-| [plan.md](plan.md) | execution plan, phases 0–11, gates |
+| [plan.md](obsolete/plan.md) | execution plan, phases 0–11, gates |
 | [updated_rules.md](updated_rules.md) | architectural + scientific constraints |
 | [updated_objective.md](updated_objective.md) | what is being tested, what counts as success |
 | [CLAUDE.md](CLAUDE.md) | condensed working contract |
@@ -110,14 +125,18 @@ avoids this. Do not rename it.
 
 ## 2. Repository map
 
+The map retains the historical pilot layout. T-OD.1 removed `automated/`,
+the old pilot runs and their exports. Read those paths at `f75c4f7`.
+
 ```
 MoRE/
 ├── plan.md, updated_rules.md, updated_objective.md   governing documents
 ├── CLAUDE.md            agent working contract
 ├── TASKS.md             checklist; every [x] carries its verification evidence
 ├── changelog.md          one entry per completed task: how, and where to look
-├── PHASE11_AUDIT.md      the pre-Phase-11 audit and its 12-item action table
-├── README.md             ⚠ §2–§3 still publish INVALIDATED numbers — T11.3
+├── RESEARCH_STATE.md     current study and evidence index
+├── IJCNN_AUDIT.md        manuscript and measurement checks
+├── README.md             project overview and historical pilot
 ├── ARCHITECTURE.md      this file
 │
 ├── code/
@@ -297,7 +316,7 @@ of steps per program, **not** the expert count, and must not be "fixed" to 6.
 ## 4a. The `task` axis, and the language data contract
 
 `task` is **orthogonal to `architecture`**. It selects the dataset, the input head and
-the output head; it does not select a model. All three architectures run both tasks
+the output head. All three architectures run all three tasks
 from the same `engine.py`, the same routing path, the same halting machinery and the
 same balance objective. There is no `language/` package for the same reason there is no
 `moe/` one.
@@ -310,8 +329,16 @@ same balance objective. There is no `language/` package for the same reason ther
 | primary metric | MSE against 0.080914 | cross-entropy in **nats/token** against 4.984947 | masked cross-entropy in **nats/scored token** (answer digits + EOS) |
 | attention | absent | **one shared causal sublayer** | **one shared causal sublayer** |
 | oracle label space | 6 operation families | 6 POS families | **7 expert groups** (E=7) |
-| held-out splits | none | none | **two**: `ood_interp` (k inside the trained range) and `ood_extrap` (k beyond it) |
+| extra OOD splits | none | separate Pile evaluation | `ood_interp` (k=5) and `ood_extrap` (k=6,7) both exceed the v4 train range of 1–4 |
 | spec / group | `canonical_spec.json` / `canonical_phase_b` | `canonical_spec_language.json` / `canonical_lang_b` | `canonical_spec_opdiff.json` / `canonical_opdiff_b` (**unfrozen by design** → every run is `exploratory`) |
+
+**Routing persistence.** On language and opdiff, `config.py:stamp_routing_persistence`
+selects `per_token` for MoRE. At depth one, `MoREWrapper.forward` routes the
+active states after causal attention and saves the selected index and gate.
+At later depths it slices both to the active positions and reuses the route.
+Balance is averaged over actual router calls. Missing persistence selects
+the legacy `per_step` path, including the pilot. The distinction matters
+when rebuilding an older checkpoint.
 
 **Absence of a `task` key MEANS `arithmetic`.** No `task` field is injected on the
 arithmetic path, which is what preserves all 15 published arithmetic `config_hash`
@@ -880,8 +907,10 @@ python code/run_correctness_suite.py
 ```
 
 It runs the eight test files in dependency order (the provenance test produces the
-run directory `test_gate5.py` reads) and prints a per-gate table. Current state,
-re-run after the T11.1 changes:
+run directory `test_gate5.py` reads) and prints a per-gate table. The following
+table records T11.1. The later CPU baseline is **356** (T-L0.3). T-OD.12
+explains the extra CUDA seeding check and the 357 count on that machine.
+Language and opdiff have additional suites.
 
 | gate | checks | verdict | what it asserts |
 |---|---:|---|---|
@@ -1220,7 +1249,9 @@ W&B metric keys must not contain `/` inside a label — use `E1_ADD_SUB`, not
 
 ## 9. Environment
 
-Full record, including how the CUDA venv was built and why: `ENVIRONMENT.md`.
+This is the historical gate-machine setup. See [SETUP.md](SETUP.md) for
+the language environment and [the review](RESEARCH_STATE.md) for local
+dependency issues found on 2026-12-13.
 
 ```
 python                 torch 2.6.0+cpu    CPU, gates
@@ -1263,8 +1294,8 @@ correctness purposes, and its output is the only gate result worth quoting:
 "python" code/run_correctness_suite.py
 ```
 
-Expected: `TOTAL 350 350 0 0` and `CORRECTNESS SUITE: ALL GATES PASS`. It takes
-about 2½ minutes, most of it the provenance test's real CLI run.
+Recorded CPU baseline at T-L0.3 and T-OD.12 is `TOTAL 356 356 0 0`
+and `CORRECTNESS SUITE: ALL GATES PASS`. CUDA adds one seed check.
 
 **Known editing hazard.** Do not put `\t` or `\n` literals inside a Python patch
 delivered through a Bash heredoc — the backslashes are collapsed before Python
@@ -1281,24 +1312,23 @@ reaching for `print` with Unicode.
 
 ## 10. Where the work stands
 
-**Phases 0–10 are closed. Phase 11 (export and report) is in progress.** Every
-correctness gate passes (350/350, §7). The canonical 3×5 matrix has been run, the
-Phase 10 ablation roster has been run, and `results/` is generated. What remains is
-writing: T11.2 the results document, T11.3 the README rewrite (§2–§3 still publish
-invalidated numbers, and §1.4 wrongly claims an L2 term prevents
-`router_noise_scale` collapse), T11.4 a human scientific audit. One provenance item
-is deliberately deferred: the canonical runs were launched from a dirty tree at
-`f7166b4`, so `code_git_dirty: true` in all 15, and the commit hash goes into the
-results files at the single end-of-Phase-11 commit. Until then provenance rests on
-`config_hash` + `resolved_config.json`, which are complete.
+T11.2 and T11.3 completed the pilot report and README. T11.4 (human
+scientific audit) and T10.A (hard oracle dispatch) remain unchecked.
+The pilot ran with a dirty tree at `f7166b4`. The original run records
+and reports are available at `f75c4f7`.
+
+The [language matrix](results/language/results.json), [opdiff-v4 matrix](results/opdiff/summary.json)
+and [language subset sweep](results/language/subset_sweep.json) are complete.
+Their scope, negative results and outstanding controls are summarized in
+[RESEARCH_STATE.md](RESEARCH_STATE.md).
 
 Per-phase evidence is in [TASKS.md](TASKS.md); how each change was made and what
 breaks if you undo it is in [changelog.md](changelog.md).
 
 ### The historical arithmetic result (`more6-v1`, design superseded)
 
-> **Read this as history, not as the paper's arithmetic result.** The submitted
-> paper's second task is `opdiff-v4` (seven operation groups, eight result digits,
+> **The scalar study is historical.** The IJCNN draft's second task is
+> `opdiff-v4` (seven operation groups, eight result digits plus EOS,
 > 3 epochs, no family supervision), whose ordering is the opposite one:
 > MoRE 0.190, MoR 0.245, MoE 0.430. See `results/opdiff/results.md`. `more6-v1`
 > is retained because it is the pilot that motivated that redesign and because
@@ -1362,24 +1392,23 @@ the value from `results/`, never from a run's console line.
 
 ### The Phase 10 ablation roster
 
-`automated/phase10_ablations.py` is the single driver and the single report. Each
-arm varies **one** field from canonical, carries its own pre-registered decision
-rule written *before* the runs, and is compared against the canonical MoRE column
-at matched seed count. Bonferroni over six arms puts α at **0.0083** — which a
-3-seed arm cannot reach at all, since its resolution floor is 0.0179 (§6).
+At `f75c4f7`, `automated/phase10_ablations.py` contains the driver and report. Each
+arm varies one field from canonical. The final aggregate compares each arm
+against all five canonical MoRE seeds. Bonferroni over six arms puts α at
+**0.0083**. The exact 3-vs-5 resolution floor is 0.0179 (§6).
 
 | arm | field varied | seeds |
 |---|---|---|
 | `dense_routing_ablation` | `model.routing_mode = dense_blend` | 42–46 |
-| `fixed_depth` | `model.fixed_depth = True` (T10.B) | 42–44 |
+| `fixed_depth` | `model.fixed_depth = True` (T10.B) | 42–46 |
 | `routing_supervision` | `loss_weights.step_routing > 0` | 42–46 |
 | `router_noise` | `model.router_noise = fixed_annealed` | 42–44 |
 | `two_blocks` | `model.num_blocks = 2` (T10.C) | 42–44 |
 | `ponder_cost_low` | `loss_weights.halting = 0.0001` (T10.J) | 42–44 |
 
-Seeds 45–46 for the four 3-seed arms are the one outstanding *optional* experiment;
-each of those arms currently prints an n = 3 resolution-floor warning in its own
-report. The T10.J arm's pre-registration text is left **verbatim** with a bracketed
+The final roster has three five-seed arms and three three-seed arms.
+The three-seed contrasts cannot pass the six-way Bonferroni threshold.
+The T10.J arm's pre-registration text is left **verbatim** with a bracketed
 correction beneath it (the 2.10× it cites was the pre-T11.0b population-std
 artifact; corrected 1.88×, p = 0.125, not significant). A pre-registration that
 gets rewritten after the fact is no longer a pre-registration — do not tidy it.

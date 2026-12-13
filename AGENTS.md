@@ -6,7 +6,7 @@ in case of any conflict:
 
 | Document | Role |
 |---|---|
-| [plan.md](plan.md) | The execution plan. Phases 0–11, gates, immediate step order. |
+| [plan.md](obsolete/plan.md) | Historical execution sequence. Its integrity gates and §20 still apply. |
 | [updated_rules.md](updated_rules.md) | Architectural and scientific constraints. Non-negotiable. |
 | [updated_objective.md](updated_objective.md) | What is being tested and what counts as success. |
 
@@ -218,7 +218,7 @@ interpretation everywhere.
 - **Two machines, two authors.** Interpreter paths are per-machine and are NOT
   interchangeable; check which machine you are on before quoting a path or a
   timing. Full record in `ENVIRONMENT.md`, handoff procedure in
-  `HANDOFF.md`.
+  `obsolete/HANDOFF.md` (completed opdiff matrix).
 
   **Vedant's machine — RTX 3050 6 GB Laptop.** The gate, calibration and
   development machine. Windows user `vedan` (Windows spells it that way; the
@@ -252,6 +252,9 @@ interpretation everywhere.
   independently labelled ablations, never for a subset of `canonical_lang_b` seeds.
 - Shell is Git Bash on Windows; the working directory persists between calls —
   **use absolute paths.**
+- For new papers and white papers, prefer editable LaTeX source and compile
+  with Tectonic (`tectonic main.tex` from the paper directory). Vedant's
+  Windows setup has `tectonic` on PATH.
 - One training system with an explicit `architecture = moe | mor | more` mode.
   Do **not** create parallel `run_moe.py` / `run_mor.py` implementations.
 - Exploratory sweep drivers live in `automated/` and must never launch canonical

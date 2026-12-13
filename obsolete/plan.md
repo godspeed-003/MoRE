@@ -1,5 +1,8 @@
 # MoRE — Finalization Plan After Repository Audit
 
+> Historical execution plan. The launch sequence is superseded. Preserve the
+> scientific constraints and failure protocol. See [current status](../RESEARCH_STATE.md).
+
 **Audience:** Claude Code / senior research coding agent
 
 **Purpose:** This is the immediate execution plan after the deep repository audit. It supersedes the older exploratory `rules.md` / `objective.md` documents and operationalizes the corrected scientific protocol. The audit found that the previous empirical results are not safe to use as paper evidence because several core mechanisms were broken or confounded. Do not start another large training matrix until the gates in this document pass.

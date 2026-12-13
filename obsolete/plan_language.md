@@ -1,5 +1,8 @@
 # plan_language.md — MoRE on English text (branch `claude/english-language-dataset-migration`)
 
+> Historical execution plan. The launch sequence is superseded. Preserve the
+> scientific constraints and failure protocol. See [current status](../RESEARCH_STATE.md).
+
 ## 0. Authority and scope
 
 This document is the execution plan for **one** thing: making the existing MoRE
@@ -10,10 +13,10 @@ It does **not** supersede anything. The authority chain is unchanged:
 
 | Document | Role | Applies to language work? |
 |---|---|---|
-| [updated_rules.md](updated_rules.md) | architectural + scientific constraints | **yes, in full** |
-| [updated_objective.md](updated_objective.md) | what is tested, what counts as success | **yes**, re-instantiated in §2 |
+| [updated_rules.md](../updated_rules.md) | architectural + scientific constraints | **yes, in full** |
+| [updated_objective.md](../updated_objective.md) | what is tested, what counts as success | **yes**, re-instantiated in §2 |
 | [plan.md](plan.md) | execution plan for the arithmetic POC | closed; §20 failure protocol still binds |
-| [CLAUDE.md](CLAUDE.md) | working contract | **yes, in full** |
+| [CLAUDE.md](../CLAUDE.md) | working contract | **yes, in full** |
 | **this file** | execution plan for the language POC | — |
 
 Where `updated_rules.md` names something arithmetic-specific (`OP_TO_EXPERT`,
@@ -23,7 +26,7 @@ are made **stricter** for language (§4.4, §7.3) because the language task
 removes the ground truth that made the looser version safe.
 
 The arithmetic POC is **finished and published as Outcome C** (see
-[README.md](README.md)). Its result is evidence and is preserved bit-for-bit:
+[README.md](../README.md)). Its result is evidence and is preserved bit-for-bit:
 
 - no arithmetic run, metric, table or test is deleted, edited, or re-interpreted;
 - `data/{train,val,test}.jsonl`, `data/dataset_meta.json`, `code/config.json`,
@@ -250,7 +253,7 @@ generator inputs alone, and shuffling remains a function of the run seed.
 ### 3.4 Manifest
 
 `data/lang/<corpus>/dataset_meta.json`, mirroring the field structure of
-[data/dataset_meta.json](data/dataset_meta.json) so `export_results.py` and the
+[data/dataset_meta.json](../data/dataset_meta.json) so `export_results.py` and the
 provenance checks need no new schema:
 
 ```text
@@ -904,7 +907,7 @@ fix because the old number looked better.
 ## 12. Phase order
 
 Phases are sized so each ends at a gate, and so a resumed session can tell from
-[TASKS_LANGUAGE.md](TASKS_LANGUAGE.md) exactly where it is.
+[TASKS_LANGUAGE.md](../TASKS_LANGUAGE.md) exactly where it is.
 
 ```text
 L-0  Environment          correct the documented interpreter and GPU; get a CUDA
