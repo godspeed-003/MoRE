@@ -2526,18 +2526,23 @@ the co-author's agent. Not part of `plan.md` §0–11. Companion paper task:
 
 ## Exploratory 1.5B language study
 
-- [x] **T-SCALE.1** Implement a shared, parameter-matched five-epoch schedule
-  for MoE, MoR and MoRE. **Evidence** in `code/test_scale.py` and
-  [SCALE_VM.md](SCALE_VM.md). Metadata counts range from 1,501,090,565
-  to 1,501,274,910. Each epoch ends with a 35,960-target update. The
-  full schedule assigns 30,025,498,200 predictions to each model.
-- [x] **T-SCALE.2** Package the VM launcher and verify interruption recovery.
-  **Evidence** from a clean extraction of [the ZIP](output/MoRE_1p5B_VM.zip).
-  Eight CPU tests passed, the CUDA-only test skipped, and the offline
-  launcher completed 15 epoch rows across a stop after update 11 and a
-  restart. A separate BF16 smoke on the 3050 resumed MoRE at update 4.
+- [x] **T-SCALE.1** Match MoE, MoR and MoRE at approximately 1.5B parameters
+  and give each of five established seeds (42–46) exactly one pass over one
+  shared 30,025,498,200-target training corpus. Each seed/architecture run
+  receives approximately 20 targets per parameter. **Evidence** in
+  `code/test_scale.py` and [SCALE_VM.md](SCALE_VM.md). Parameter counts range
+  from 1,501,090,565 to 1,501,274,910; the last update has 48,728 targets.
+  The five seeds reuse the same corpus; they do not represent five disjoint
+  corpora.
+- [x] **T-SCALE.2** Add five-seed resume and aggregation, including paired
+  leave-one-seed-out checks for architecture rankings. The VM launcher can
+  divide the seeds across two distinct GPUs. The local five-seed smoke suite
+  covers all three arms and a deliberate 5-epoch tiny fixture; it is not the
+  full-scale protocol. No full-scale data download or training was run.
 - [ ] **T-SCALE.3** Measure A100 memory and throughput per architecture
-  and train on the full packed corpus when the VM is available.
+  and train the five-seed one-pass study on the full packed corpus when the
+  VM is available. The current runtime table is a throughput sensitivity
+  analysis, not an A100 measurement.
 
 ## Standing constraints (apply to every task above)
 - Primary metric is **validation task loss**, never `total_loss`.

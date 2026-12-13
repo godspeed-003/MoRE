@@ -11398,3 +11398,22 @@ after the final save. Its launcher resumed MoR at step 2 after 11 total
 updates and produced all 15 epoch records. A separate 3.65M-parameter
 BF16 fixture on the laptop resumed MoRE at step 4. No full-scale training
 or A100 timing was performed. See `SCALE_VM.md` for the launch procedure.
+
+## 2026-12-13 — T-SCALE.1/.2 · Preserve five seeds and use one pass per run
+
+Kept the same seed IDs as all 45 prior language, arithmetic and subset runs:
+42, 43, 44, 45 and 46. Changed the exploratory scale protocol from five
+repeated passes to one pass per seed over the shared 30,025,498,200-target
+FineWeb-Edu training stream. Each seed/architecture run gets approximately
+20 targets per parameter; five seeds reuse the corpus and are not five
+disjoint datasets. Added per-architecture mean/sample-SD aggregation and
+paired leave-one-seed-out checks of the winner and pairwise directions. The
+protocol is versioned as `scale_language_v3`, so older five-pass checkpoints
+cannot silently resume under the new one-pass schedule. A second GPU worker
+waits up to seven days for a shared corpus that is still downloading or
+tokenizing. The launcher can split independent seeds over two distinct GPUs. The 10k
+effective-predictions/s scenario implies about 521 days on one A100; the
+two-GPU 3:2 seed split implies about 313 days, versus 261 days under ideal
+2x scaling. These are arithmetic scenarios, not measured throughput.
+Verified only with tiny offline CPU fixtures; no full corpus, 1.5B run or
+A100 benchmark has been performed. See `SCALE_VM.md`.

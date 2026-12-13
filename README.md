@@ -33,7 +33,7 @@ the three studies, their controls and the status of older documents. The
 > schedule and the output mixture. See the
 > [language results](results/language/results.json).
 
-### Run the exploratory 1.5B comparison on one A100
+### Run the exploratory 1.5B five-seed comparison
 
 Use the [portable VM package](output/MoRE_1p5B_VM.zip) or this checkout.
 The [VM guide](SCALE_VM.md) covers hardware, disk space, licenses, recovery
@@ -43,12 +43,15 @@ and cost estimates. From the package root on the VM, start or resume with
 python3 run_scale.py --vm --work-dir /mnt/persistent/more-scale
 ```
 
-The launcher installs dependencies, prepares a shared FineWeb-Edu split
-once and trains MoE, MoR and MoRE sequentially for five epochs each.
-The trainable parameter counts differ by at most 0.0123%. Each model sees
-6,005,099,640 targets per epoch, or 30,025,498,200 predictions in total.
-Five passes over the same corpus make the 20-token scaling rule a budget
-estimate. This protocol has only been exercised on small fixtures.
+The launcher installs dependencies, prepares one shared 30.025B-token
+FineWeb-Edu training corpus, then runs MoE, MoR and MoRE for one pass
+with each of the five established seeds (42–46). The trainable parameter
+counts differ by at most 0.0123%. The approximate 20-targets-per-parameter
+budget applies to each seed/architecture run. Seeds measure initialization
+variability; they do not add new unique corpus tokens. At completion, the
+study writes mean/sample-SD results and paired comparisons both with all five
+seeds and after holding each seed out. The 1.5B protocol has only been tested
+on small fixtures; full training awaits an A100 VM.
 
 With PyTorch, NumPy and filelock installed, use `python run_scale.py --plan`
 for metadata-only counts or `python run_scale.py --smoke` for a tiny

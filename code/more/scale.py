@@ -32,8 +32,8 @@ def resolve(raw, architecture=None):
     for group in ("model", "training", "data", "loss_weights"):
         if cfg[group].keys() != default[group].keys():
             raise ValueError(f"Invalid {group} fields")
-    if cfg.keys() != default.keys() or cfg["protocol"] != "scale_language_v2":
-        raise ValueError("Expected the exploratory scale_language_v2 protocol")
+    if cfg.keys() != default.keys() or cfg["protocol"] != "scale_language_v3":
+        raise ValueError("Expected the exploratory scale_language_v3 protocol")
     cfg["task"] = "language"
     arm = cfg["architecture"] = architecture or cfg["architecture"]
     if arm not in ARMS:

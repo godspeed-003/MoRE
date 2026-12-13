@@ -18,6 +18,9 @@ from more import scale_matrix as matrix
 
 def small(arm="more", precision="fp32"):
     raw = json.loads(s.DEFAULT.read_text())
+    # Keep the tiny direct train/resume fixtures at five short epochs even
+    # though the full-scale protocol is one pass over the 30B-token corpus.
+    raw["training"]["epochs"] = 5
     raw["model"].update(d_model=16, n_heads=2, num_blocks=2, max_depth=3)
     raw["data"].update(seq_len=8, validation_tokens=17)
     raw["training"].update(accumulation=2, precision=precision, warmup_updates=2)
@@ -68,9 +71,9 @@ class ScaleTests(unittest.TestCase):
         plan = s.plan(s.resolve(raw))
         self.assertEqual(plan["parameters"], 1_501_274_910)
         self.assertEqual(plan["target_tokens"], 30_025_498_200)
-        self.assertEqual(plan["optimizer_updates"], 229080)
-        self.assertEqual(plan["final_update_tokens"], 35960)
-        self.assertEqual(plan["tokens_per_epoch"], 6_005_099_640)
+        self.assertEqual(plan["optimizer_updates"], 229077)
+        self.assertEqual(plan["final_update_tokens"], 48728)
+        self.assertEqual(plan["tokens_per_epoch"], 30_025_498_200)
         for a, count in zip(s.ARMS, (1_501_205_760, 1_501_090_565, 1_501_274_910)):
             arm = s.plan(s.resolve(raw, a))
             self.assertEqual(arm["parameters"], count)
@@ -79,10 +82,9 @@ class ScaleTests(unittest.TestCase):
             for field in ["target_tokens", "optimizer_updates", "final_update_tokens",
                           "tokens_per_epoch", "tokens_per_update", "updates_per_epoch"]:
                 self.assertEqual(arm[field], plan[field])
-            for epoch in range(1, 6):
-                step = epoch * 45816
-                self.assertEqual(s.tokens_at(arm, step), 6_005_099_640 * epoch)
-                self.assertEqual(s.tokens_at(arm, step) - s.tokens_at(arm, step-1), 35960)
+            step = 229077
+            self.assertEqual(s.tokens_at(arm, step), 30_025_498_200)
+            self.assertEqual(s.tokens_at(arm, step) - s.tokens_at(arm, step-1), 48728)
         raw["training"]["precision"] = "fp16"
         with self.assertRaises(ValueError):
             s.resolve(raw)
@@ -236,7 +238,9 @@ class ScaleTests(unittest.TestCase):
             root = directory / "runs" / first["id"]
             with (root / "results.tsv").open("ab") as f:
                 f.write(b"uncommitted row\n")
-            report = matrix.run(work, smoke=True, max_updates=1)
+            used = [0]
+            report = matrix.run(work, smoke=True, max_updates=1, update_counter=used)
+            self.assertEqual(used[0], 1)
             self.assertEqual(list(report["final_epoch"]), ["moe"])
             self.assertFalse(report["complete"])
             self.assertEqual(json.loads(state.read_text())["runs"]["mor"]["step"], 1)
@@ -256,6 +260,51 @@ class ScaleTests(unittest.TestCase):
             with mock.patch.object(matrix, "engine_digest", return_value="changed"):
                 with self.assertRaisesRegex(ValueError, "Changed code"):
                     matrix.run(work, smoke=True)
+
+    def test_five_seed_study_summary(self):
+        """The study driver keeps one corpus and emits a five-seed summary."""
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            work = Path(temp)
+            report = matrix.run_study(work, seeds=matrix.DEFAULT_SEEDS, smoke=True)
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["completed_seeds"], list(matrix.DEFAULT_SEEDS))
+            self.assertTrue(report["summary_written"])
+            seed_table = work / "smoke-cpu-seeds.tsv"
+            summary = work / "smoke-cpu-summary.tsv"
+            sensitivity = work / "smoke-cpu-seed-sensitivity.tsv"
+            study = work / "smoke-cpu-study.json"
+            self.assertTrue(seed_table.is_file())
+            self.assertTrue(summary.is_file())
+            self.assertTrue(sensitivity.is_file())
+            self.assertTrue(study.is_file())
+            with seed_table.open(encoding="utf8", newline="") as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual(len(rows), 15)
+            self.assertEqual(sorted({int(row["seed"]) for row in rows}), list(matrix.DEFAULT_SEEDS))
+            with summary.open(encoding="utf8", newline="") as f:
+                aggregate = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual([row["architecture"] for row in aggregate], list(s.ARMS))
+            self.assertTrue(all(int(row["seeds"]) == 5 for row in aggregate))
+            with sensitivity.open(encoding="utf8", newline="") as f:
+                loo = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual(len(loo), 18)  # three pairs with all seeds, then five leave-one-out sets
+            metrics = json.loads(study.read_text(encoding="utf8"))["seed_sensitivity"]
+            self.assertIsInstance(metrics["best_architecture_stable"], bool)
+            self.assertIsInstance(metrics["all_pairwise_directions_stable"], bool)
+
+    def test_study_update_budget_tracks_new_work_only(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            seen = []
+
+            def fake_run(work, *, seed, smoke, cuda, max_updates, update_counter):
+                seen.append(seed)
+                update_counter[0] += 2
+                return {"complete": True, "dataset": "fixture", "final_epoch": {}}
+
+            with mock.patch.object(matrix, "run", side_effect=fake_run):
+                report = matrix.run_study(temp, smoke=True, max_updates=2)
+            self.assertEqual(seen, [42])
+            self.assertEqual(report["remaining_updates"], 0)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
                          "CUDA bf16 unavailable")

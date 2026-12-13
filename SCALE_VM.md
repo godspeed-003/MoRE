@@ -1,4 +1,4 @@
-# Train MoE, MoR and MoRE on one A100
+# Five-seed MoE, MoR and MoRE study
 
 From the extracted package or the root of the `scaled` checkout on the VM,
 run this command with a writable persistent volume mounted at `/mnt/persistent`.
@@ -10,28 +10,43 @@ python3 run_scale.py --vm --work-dir /mnt/persistent/more-scale
 This starts **real training**. The launcher creates `.venv-scale` next to
 itself, installs [the CUDA dependencies](requirements-scale.txt), checks
 the GPU, downloads and packs the data once, then trains MoE, MoR and MoRE
-in sequence for five epochs each. It defaults to seed 42. Use the same
-command to resume. The default work directory is `scale-work/` beside
-the script if you omit `--work-dir`. Run under a VM job manager or inside
-`tmux` to survive SSH disconnects. No W&B account is required.
+for one pass over the shared 30.025B-target corpus for each of five
+independent seeds, 42–46. A single A100 runs five seed bundles
+sequentially. To use two A100s concurrently:
+
+```bash
+python3 run_scale.py --vm --workers 2 --devices 0 1 \
+  --work-dir /mnt/persistent/more-scale
+```
+
+Workers share the packed corpus and write independent seed directories.
+The parent writes a comparison report only after all seeds and architectures
+finish. Re-run the same command after interruption to resume incomplete runs
+and skip completed ones. Two workers split the five seed bundles 3-to-2.
+Run under a VM job manager or inside `tmux` to survive SSH disconnects.
+No W&B account is required.
 
 ## Provision the VM
 
 - Use Linux x86-64, Python 3.11 or 3.12 with venv and pip, and a current
   NVIDIA driver compatible with CUDA 12.6. Check that `nvidia-smi` sees the
-  A100. With several GPUs visible the process uses the first one.
+  A100. Two-worker mode requires explicit, distinct GPU IDs.
   The bundled setup installs PyTorch 2.6.0+cu126. Use `--current-env`
   only for a preconfigured environment with the dependencies installed.
-- Prefer an **80 GB A100** and 64 GiB host RAM. FP32 parameters, gradients
+- Prefer **two 80 GB A100s** and 64 GiB host RAM; one 80 GB card is the
+  sequential option. FP32 parameters, gradients
   and two AdamW moments alone use about 22.37 GiB. BF16 autocast and block
   activation checkpointing reduce activation memory. The peak depends on
   learned halting and the 55,296-wide MoR FFN. Fit on a 40 GB A100 and
   full-scale throughput remain unverified.
-- Allow at least **120 GiB free on persistent storage** per seed for
-  approximately 11.19 GiB packed data, three 16.8 GiB restart states,
-  three 5.6 GiB best models, temporary checkpoint replacements, logs
-  and a temporary Parquet shard. Allow extra space for backups and
-  roughly 20 GiB for Python packages and installation on the system disk.
+- Plan for at least **500 GiB free persistent storage** for the shared
+  tokenized corpus, five seeds' checkpoints and logs, one temporary
+  downloaded Parquet shard and atomic-save headroom. The 30.0B-token
+  packed GPT-2 stream alone is about 55.9 GiB. Downloaded Parquet shards
+  are temporary and removed after packing; they are not a persistent cache.
+  The per-seed 120 GiB code warning is only a guardrail, not a complete
+  five-seed capacity estimate. Put the virtual environment on the system
+  disk and allow extra room there for Python packages and installation.
 - Enable HTTPS for PyPI, PyTorch wheels, Hugging Face Hub and its
   download hosts, and the GPT-2 resources used by tiktoken. Keep source
   and the work directory on filesystems with working file locks and
@@ -71,8 +86,10 @@ goes to a separate run group. `perf/post_warmup_tokens_sec` excludes the
 first update of each process, validation, preparation and checkpoint I/O.
 For each arm divide remaining predictions by measured tokens per second
 and then by 86,400 to estimate training days. At an illustrative 10,000
-tokens/s per arm the whole study takes about **104.3 GPU-days** before
-overhead. Rates can differ substantially across arms and over training.
+tokens/s per arm, one architecture/seed run takes about 34.8 days; all three
+architectures for one seed take 104.3 GPU-days; the full five-seed study
+takes about **521 GPU-days** on one A100 before overhead. Rates can differ
+substantially across arms and over training.
 Multiply total GPU-hours by the VM hourly price and add storage costs.
 
 ## What each model sees
@@ -112,16 +129,19 @@ is matched within 0.1% both with and without embeddings. Active FLOPs,
 activation memory and training time vary.
 
 The budget applies the approximate [Chinchilla](https://arxiv.org/abs/2203.15556)
-heuristic of 20 predictions per stored MoRE parameter to all three arms.
-Each repeats the **same 6,005,099,640 training targets five times** in
-the same order. That gives 30,025,498,200 predictions per arm and
-90,076,494,600 across the three. Repetition and sparse recursive computation
-limit what can be inferred from the dense scaling rule. Compute optimality
-has yet to be established for this experiment.
+heuristic of 20 predictions per stored MoRE parameter to each independent
+model run. Every seed and architecture gets one pass over the same
+30,025,498,200 training targets. The five seeds differ in initialization
+and training RNG, not corpus identity: this is a controlled comparison, not
+five corpora or 150B unique tokens. Each architecture processes 150.13B
+targets across its five runs; the complete 3×5 study processes 450.36B
+predictions. The 20:1 budget applies per run, not summed over seeds. Sparse
+recursive compute also differs from the dense scaling-law setting; this is
+not proof of compute optimality.
 
-Each epoch contains 45,815 updates of 64 × 2,048 targets plus one update of
-35,960 targets (17 full sequences and one of length 1,144). Gradients are
-weighted by target count. The 229,080 updates per arm share an AdamW
+One pass takes 229,077 updates: 229,076 updates of 64 × 2,048 targets,
+followed by 48,728 targets (23 full sequences and one sequence of length
+1,624). Gradients are weighted by target count. Runs use an AdamW
 schedule with betas 0.9 and 0.95, weight decay 0.1 on matrices, gradient
 norm clipping at 1, 2,000 warmup updates to 0.00025 and cosine decay to
 0.000025. Balance and ponder penalties apply where the architecture uses
@@ -130,9 +150,9 @@ in nats per token for comparison. Total loss includes auxiliary terms.
 
 ## Progress and restart
 
-Under the work directory, `data/fineweb-edu/` contains the packed streams,
-shard progress and checksummed manifest. `fineweb-edu-seed42/` contains
-the following outputs for the default seed.
+Under the work directory, `data/fineweb-edu/` contains one shared packed
+corpus, shard progress and checksummed manifest. Each
+`fineweb-edu-seed{42..46}/` directory contains one independent comparison.
 
 | File | How to use it |
 |---|---|
@@ -142,15 +162,40 @@ the following outputs for the default seed.
 | `runs/<id>/config.json`, `resolved_config.json` | Reconstruct the source settings and actual arm, seed and data identity. |
 | `runs/<id>/latest.pt` | Resume with weights, AdamW moments, update, target counts, epoch history and RNG state. |
 | `runs/<id>/checkpoint.pt` | Load the weights at minimum measured validation CE. |
-| `epochs.tsv`, `comparison.json` | Compare completed arms at epoch boundaries and at the fifth epoch. Expect 15 rows and `complete: true` at completion. |
+| `epochs.tsv`, `comparison.json` | Per-seed results; expect 3 rows and `complete: true` after one seed finishes. |
+| `fineweb-edu-seeds.tsv` | The 15 seed/architecture validation records. |
+| `fineweb-edu-summary.tsv` | Per-architecture mean and sample SD, only after all 5 seeds finish. |
+| `fineweb-edu-seed-sensitivity.tsv` | Paired validation-loss differences for every architecture pair with all seeds and with each seed held out. |
+| `fineweb-edu-study.json` | Records whether the best arm and every pairwise direction remain stable when one seed is held out. |
 
-Validation runs every 1,000 updates and at each epoch end. The launcher
+Validation runs every 1,000 updates and at the one-pass endpoint. The launcher
 replaces `latest.pt` every 500 updates, on validation and at a requested
 update limit. A hard stop can lose work since the last completed save.
 On restart it repeats an unfinished data shard or restores the committed
 update, archives trailing TSV rows, repairs a pending best-model save and
 skips finished arms. CUDA runs use a fixed seed with nondeterministic
 kernels, so bitwise equality after restart is not guaranteed.
+
+## Runtime scenarios (not A100 measurements)
+
+No full 1.5B training or A100 throughput measurement has been made. Runtime
+depends on architecture; MoR's recursive wide FFN can be materially slower
+than its parameter-matched alternatives. For scale planning, the table below
+uses a hypothetical *effective aggregate* throughput across all architectures
+and all 450.36B predictions. It is a sensitivity analysis, not a benchmark.
+
+| Effective predictions/s per A100 | 1 A100, sequential | 2 A100s, ideal 2× | 2 A100s, five-seed 3:2 split* |
+|---:|---:|---:|---:|
+| 2,000 | 2,606 days (7.1 y) | 1,303 days (3.6 y) | 1,564 days (4.3 y) |
+| 5,000 | 1,043 days (2.9 y) | 521 days (1.4 y) | 626 days (1.7 y) |
+| 10,000 | 521 days (1.4 y) | 261 days (0.7 y) | 313 days (0.9 y) |
+| 20,000 | 261 days (0.7 y) | 130 days (0.4 y) | 156 days (0.4 y) |
+
+`*`Assumes similar time per seed bundle. Since seeds are indivisible and
+split 3-to-2, the optimistic study speedup is 1.67× rather than 2×.
+Actual runtime may be substantially higher or lower. Before reserving a
+long VM, benchmark each architecture on the provisioned A100 and use its
+measured throughput in the corresponding work calculation.
 
 On a replacement VM, mount the **whole work directory** and use the same
 package and seed. Recreate the virtual environment from the launcher

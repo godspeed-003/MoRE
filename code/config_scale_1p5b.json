@@ -1,5 +1,5 @@
 {
-  "protocol": "scale_language_v2",
+  "protocol": "scale_language_v3",
   "architecture": "more",
   "model": {
     "d_model": 2304,
@@ -16,7 +16,7 @@
     "validation_tokens": 1048576
   },
   "training": {
-    "epochs": 5,
+    "epochs": 1,
     "tokens_per_parameter": 20,
     "precision": "bf16",
     "micro_batch": 1,
