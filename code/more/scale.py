@@ -21,6 +21,7 @@ from .model import MoREModel
 from .run_context import RunContext, RUNS_ROOT, config_hash
 from .scale_data import SOURCE, batches, open_streams, prepare, publish, save_json
 from .seeding import apply_seeding
+from .flops import check_crossing, forward_breakdown, validate_progress
 
 DEFAULT = Path(__file__).resolve().parents[1] / "config_scale_1p5b.json"
 ARMS = ("moe", "mor", "more")
@@ -120,6 +121,8 @@ class ScaleLM(MoREModel):
         sums["exit_N"] = sums["dispatched"] / positions
         sums["forced_exit_rate"] = sums["forced_exits"] / positions
         sums["attention_passes"] = sums["attn_query_slots"] / positions
+        # Accumulate before combining microbatches of different sequence lengths.
+        sums["attention_pairs"] = sums["attn_query_slots"] * x.size(1)
         for key in ("mean_halt_mass", "mean_remainder", "entropy_term", "switch_aux_term"):
             sums[key] /= blocks
         return self.lm_head(h), balance / blocks, ponder / blocks, sums
@@ -187,7 +190,7 @@ def window(net, cfg, stream, device, offset, count, halting_weight):
     # Sums count events, other statistics are weighted by valid targets. A
     # partial last update must neither repeat nor discard any training labels.
     counts = {"dispatched", "expert_evaluations", "router_calls", "dispatch_steps",
-              "overflow", "attn_query_slots", "forced_exits", "early_exits"}
+              "overflow", "attn_query_slots", "attention_pairs", "forced_exits", "early_exits"}
     totals = {}
     for x, y in batches(stream, offset, count, t["micro_batch"], d["seq_len"], device):
         loss, stats = calculate(net, cfg, x, y, halting_weight)
@@ -245,11 +248,19 @@ def restore(path, net, opt, cfg, schedule, root):
     # copies optimizer states to device, so mmap limits host memory there.
     cuda = next(net.parameters()).is_cuda
     data = torch.load(path, weights_only=True, map_location="cpu", mmap=cuda)
+    budget = cfg.get("compute_budget")
     if (data["config_hash"] != config_hash(cfg) or data["seed"] != cfg["provenance"]["seed"]
             or data["tokens"] != tokens_at(schedule, data["update"])
             or data["update"] <= 0 or cuda != (data["cuda_rng"] is not None)
-            or len(data["history"]) != data["update"] // schedule["updates_per_epoch"]):
+            or (not budget and len(data["history"]) != data["update"] // schedule["updates_per_epoch"])):
         raise ValueError("Resume requires matching config, corpus, seed, device type and update schedule")
+    if budget:
+        metrics = data["metrics"]
+        if (data.get("flops") != metrics["compute/flops_used"]
+                or data["update"] != metrics["step"] or data["tokens"] != metrics["tokens"]
+                or (data["tokens"] == schedule["target_tokens"] and data["flops"] < budget["target"])):
+            raise ValueError("Inconsistent compute checkpoint")
+        validate_progress(metrics, data["history"], budget)
     net.load_state_dict(data["model"])
     opt.load_state_dict(data["optimizer"])
     torch.set_rng_state(data["rng"])
@@ -276,7 +287,10 @@ def restore(path, net, opt, cfg, schedule, root):
             shutil.copyfile(old / "checkpoint.pt", root / "checkpoint.pt")
         if not (root / "checkpoint.pt").is_file():
             raise FileNotFoundError("Previous best checkpoint.pt is missing")
-    return {k: data[k] for k in ("update", "tokens", "best_step", "best_loss", "history", "metrics")}
+    keys = ["update", "tokens", "best_step", "best_loss", "history", "metrics"]
+    if budget:
+        keys.append("flops")
+    return {k: data[k] for k in keys}
 
 
 def synchronize(device):
@@ -285,9 +299,21 @@ def synchronize(device):
 
 
 def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, benchmark=False):
-    """One scale loop for all arms. stop_after counts additional optimizer updates."""
+    """One scale loop for all arms.
+
+    ``compute_budget`` enables the exploratory iso-FLOPs ablation.  The ordinary
+    token schedule remains the hard data ceiling; the loop stops after the
+    first committed update whose realised dense-matmul training-FLOP proxy
+    reaches the common target.  The final update is deliberately not split,
+    so the recorded overshoot is an honest consequence of optimizer-update
+    granularity rather than an invented fractional update.
+    """
     t = cfg["training"]
     arm = cfg["architecture"]
+    budget = cfg.get("compute_budget")
+    if budget != schedule.get("compute_budget") or (budget and benchmark):
+        raise ValueError("Compute budget must match the training plan")
+    history_key = "compute_history" if budget else "epoch_history"
     total = schedule["optimizer_updates"]
     per_epoch = schedule["tokens_per_epoch"]
     target = schedule["target_tokens"]
@@ -306,12 +332,13 @@ def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, ben
                             lr=t["lr"], betas=(.9, .95), weight_decay=t["weight_decay"],
                             fused=device.type == "cuda")
     progress = (restore(resume, net, opt, cfg, schedule, root) if resume else
-                dict(update=0, tokens=0, best_step=0, best_loss=math.inf, history=[]))
+                dict(update=0, tokens=0, best_step=0, best_loss=math.inf, history=[], flops=0))
+    used_flops = progress["flops"] if budget else 0
     step, seen = progress["update"], progress["tokens"]
     # A crash after the last save can leave a completed arm marked running.
     # Recovering its metadata consumes zero updates in this invocation.
     cfg["provenance"]["resumed_at_update"] = step
-    if step == total:
+    if step == total or (budget and used_flops >= budget["target"]):
         save_json(root / "metrics.json", progress["metrics"])
         return progress["metrics"]
     start = step
@@ -321,7 +348,8 @@ def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, ben
                              torch_version=str(torch.__version__), device=str(device),
                              gpu_name=torch.cuda.get_device_name() if device.type == "cuda" else None)
     save_json(root / "resolved_config.json", cfg)
-    print(f"Run {ctx.dir} | {arm} | updates {step+1}..{end} | target {target:,}", flush=True)
+    goal = f"{budget['target']:,} matrix FLOPs" if budget else f"{target:,} targets"
+    print(f"Run {ctx.dir} | {arm} | updates {step+1}..{end} | {goal}", flush=True)
     elapsed = timed_targets = 0
     table = root / "results.tsv"
     if not resume and table.exists():
@@ -333,22 +361,38 @@ def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, ben
     with table.open("a", encoding="utf8", newline="") as f:
         if resume:
             writer = csv.DictWriter(f, columns, delimiter="\t", restval="N/A")
-        while step < end:
+        while step < end and (not budget or used_flops < budget["target"]):
             step += 1
             epoch, offset = divmod(seen, per_epoch)
             epoch += 1
             n = tokens_at(schedule, step) - seen
             epoch_end = offset + n == per_epoch
-            rate = lr_at(t, step, total)
-            for group in opt.param_groups:
-                group["lr"] = rate
             weights = cfg["loss_weights"]
-            halt = weights["halting"] * min(1., step / (weights["halting_warmup_fraction"] * total))
+            # Ponder is part of the forward loss, so it uses the fraction
+            # already spent. The optimizer can use this update's exact cost.
+            phase = used_flops / budget["target"] if budget else step / total
+            halt = weights["halting"] * min(1., phase / weights["halting_warmup_fraction"])
             synchronize(device)
             before = time.perf_counter()
             net.train()
             opt.zero_grad(set_to_none=True)
             values = window(net, cfg, streams["train"], device, offset, n, halt)
+            schedule_step = step
+            milestone = None
+            if budget:
+                costs = forward_breakdown(values, cfg, n)
+                if costs["training_flops"] > budget["max_update"]:
+                    raise ArithmeticError("Update exceeds the compute bound")
+                used_flops += costs["training_flops"]
+                if epoch_end and used_flops < budget["target"]:
+                    raise ArithmeticError("Exhausted the corpus below the FLOP target")
+                schedule_step = min(total, total * used_flops / budget["target"])
+                crossed = used_flops * budget["intervals"] // budget["target"]
+                if crossed > len(progress["history"]):
+                    milestone = crossed
+            rate = lr_at(t, schedule_step, total)
+            for group in opt.param_groups:
+                group["lr"] = rate
             norm = torch.nn.utils.clip_grad_norm_(net.parameters(), t["grad_clip"],
                                                    error_if_nonfinite=True)
             opt.step()
@@ -361,14 +405,28 @@ def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, ben
             data = dict(epoch=epoch, epoch_tokens=offset+n, step=step, update_tokens=n,
                         tokens=seen, target_tokens=target, lr=rate, grad_norm=float(norm),
                         halting_weight=halt, **report(values, "train", arm))
+            if budget:
+                data.update({f"compute/{k}": v for k, v in costs.items()})
+                data.update({"compute/flops_per_token": costs["training_flops"] / n,
+                             "compute/avg_flops_per_token": used_flops / seen,
+                             "compute/flops_used": used_flops,
+                             "compute/flop_target": budget["target"],
+                             "compute/fraction": used_flops / budget["target"],
+                             "compute/flop_overshoot": max(0, used_flops - budget["target"]),
+                             "compute/target_reached": used_flops >= budget["target"],
+                             "compute/milestone": milestone or "N/A"})
+                if milestone:
+                    check_crossing(data, budget, len(progress["history"]) + 1)
             data["perf/throughput_tokens_sec"] = n / secs
             if device.type == "cuda":
                 data["perf/gpu_peak_alloc_gib"] = torch.cuda.max_memory_allocated() / 2**30
                 data["perf/gpu_peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2**30
             if elapsed:
                 data["perf/post_warmup_tokens_sec"] = timed_targets / elapsed
-                data["perf/projected_training_days"] = target * elapsed / timed_targets / 86400
-            evaluate = not benchmark and (step % t["eval_every"] == 0 or epoch_end)
+                if not budget:
+                    data["perf/projected_training_days"] = target * elapsed / timed_targets / 86400
+            evaluate = milestone is not None if budget else (
+                not benchmark and (step % t["eval_every"] == 0 or epoch_end))
             if evaluate:
                 net.eval()
                 with torch.no_grad():
@@ -379,24 +437,25 @@ def train(cfg, ctx, streams, device, schedule, resume=None, stop_after=None, ben
                     progress.update(best_loss=val["task_loss"], best_step=step)
                 data["best_val_loss"] = progress["best_loss"]
                 data["best_step"] = progress["best_step"]
-                if epoch_end:
+                if milestone or epoch_end:
                     progress["history"].append(dict(data))
-                    data["epoch_history"] = progress["history"]
+                    data[history_key] = progress["history"]
             if writer is None:
-                names = [k for k in data if k != "epoch_history"]
+                names = [k for k in data if k != history_key]
                 names.extend(k for k in ("perf/post_warmup_tokens_sec", "perf/projected_training_days",
                              "best_val_loss", "best_step", *report(values, "val", arm)) if k not in data)
                 writer = csv.DictWriter(f, names, delimiter="\t", restval="N/A")
                 writer.writeheader()
-            writer.writerow({k: v for k, v in data.items() if k != "epoch_history"})
+            writer.writerow({k: v for k, v in data.items() if k != history_key})
             f.flush()
             if not benchmark and (evaluate or step % t["save_every"] == 0 or step == end):
-                progress.update(update=step, tokens=seen, metrics=data, table_bytes=f.tell())
+                progress.update(update=step, tokens=seen, metrics=data, table_bytes=f.tell(),
+                                flops=used_flops)
                 save_state(root / "latest.pt", net, opt, cfg, progress)
                 if progress["best_step"] == step:
                     atomic_save(root / "checkpoint.pt", net.state_dict())
             if evaluate or step == end or step == start + 1 or step % t["log_every"] == 0:
-                print(json.dumps({k: v for k, v in data.items() if k != "epoch_history"},
+                print(json.dumps({k: v for k, v in data.items() if k != history_key},
                                  allow_nan=False), flush=True)
                 save_json(root / "metrics.json", data)
     return data

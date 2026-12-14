@@ -35,6 +35,8 @@ def main():
     mode.add_argument("--vm", action="store_true", help="Install dependencies, pack FineWeb-Edu and train")
     mode.add_argument("--plan", action="store_true", help="Count all 1.5B shapes without allocating weights")
     mode.add_argument("--smoke", action="store_true", help="Tiny offline five-seed matrix on CPU")
+    parser.add_argument("--iso-flops", action="store_true",
+                        help="Match estimated training matrix FLOPs to one MoE pass")
     parser.add_argument("--cuda", action="store_true", help="Use BF16 CUDA for --smoke only")
     parser.add_argument("--current-env", action="store_true", help="Use existing VM environment and skip installation")
     parser.add_argument("--work-dir", type=Path, default=ROOT / "scale-work",
@@ -96,6 +98,8 @@ def main():
                 command.append("--vm")
             else:
                 command.extend(["--smoke", "--cuda"])
+            if args.iso_flops:
+                command.append("--iso-flops")
             env = os.environ.copy()
             env["CUDA_VISIBLE_DEVICES"] = str(device)
             env["PYTHONUNBUFFERED"] = "1"
@@ -106,7 +110,7 @@ def main():
         sys.path.insert(0, str(ROOT / "code"))
         from more.scale_matrix import run_study
         report = run_study(args.work_dir.expanduser().resolve(), seeds=args.seeds,
-                           smoke=args.smoke, cuda=True)
+                           smoke=args.smoke, cuda=True, iso_flops=args.iso_flops)
         if not report.get("complete"):
             raise SystemExit("Workers finished but the five-seed comparison is incomplete")
         return
@@ -116,7 +120,7 @@ def main():
     from more.scale_matrix import run_study
     run_study(args.work_dir.expanduser().resolve(), seeds=args.seeds, smoke=args.smoke,
               cuda=args.cuda or args.vm, plan_only=args.plan, max_updates=args.max_updates,
-              allow_subset=args.worker)
+              allow_subset=args.worker, iso_flops=args.iso_flops)
 
 
 if __name__ == "__main__":

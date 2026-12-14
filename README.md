@@ -53,9 +53,15 @@ study writes mean/sample-SD results and paired comparisons both with all five
 seeds and after holding each seed out. The 1.5B protocol has only been tested
 on small fixtures; full training awaits an A100 VM.
 
+Add `--iso-flops` to run the [compute-matched ablation](SCALE_VM.md#iso-flops-ablation).
+Each model gets the estimated training matrix FLOPs of one MoE pass.
+Validation runs at 25%, 50%, 75% and 100% of that budget. The reports
+show how many targets each model processed and keep the two studies separate.
+
 With PyTorch, NumPy and filelock installed, use `python run_scale.py --plan`
 for metadata-only counts or `python run_scale.py --smoke` for a tiny
-offline CPU run. The earlier studies below retain their original settings.
+offline CPU run. Both accept `--iso-flops`. The earlier studies below
+retain their original settings.
 
 ### Three tasks, one engine
 

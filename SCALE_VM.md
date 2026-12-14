@@ -1,7 +1,9 @@
 # Five-seed MoE, MoR and MoRE study
 
 From the extracted package or the root of the `scaled` checkout on the VM,
-run this command with a writable persistent volume mounted at `/mnt/persistent`.
+choose the experiment to run. Both use seeds 42–46, the same model shapes
+and the same validation set. Mount a writable volume at `/mnt/persistent`.
+The default command matches stored parameters and training data.
 
 ```bash
 python3 run_scale.py --vm --work-dir /mnt/persistent/more-scale
@@ -25,6 +27,64 @@ finish. Re-run the same command after interruption to resume incomplete runs
 and skip completed ones. Two workers split the five seed bundles 3-to-2.
 Run under a VM job manager or inside `tmux` to survive SSH disconnects.
 No W&B account is required.
+
+## Iso-FLOPs ablation
+
+Use the following command on the VM for the **separate compute-matched
+study**. This starts real training. Add `--workers 2 --devices 0 1` to
+split the seeds over two GPUs. Repeat the same command to resume.
+
+```bash
+python3 run_scale.py --vm --iso-flops --work-dir /mnt/persistent/more-scale
+```
+
+The two studies can use the same work directory sequentially. The launcher
+reuses the checksummed FineWeb-Edu streams and writes separate runs and
+results under the prefix `fineweb-edu-iso-flops`. Running both studies
+trains 30 models in total. Allow about 1 TiB of persistent storage if
+keeping both sets of checkpoints. Use the original package to resume
+any runs started before this change, since the engine fingerprint changed.
+
+The shared budget per architecture and seed is **108,717,307,631,166,689,280
+estimated training matrix FLOPs**, the cost of one MoE pass including
+the short final sequence. A run begins at the same first training target
+and stops at the first complete optimizer update reaching this budget.
+MoR and MoRE may consume shorter prefixes. In the plan, `target_tokens`
+and `optimizer_updates` are upper bounds. Read `tokens` and `step` in
+the results for actual exposure. The full-scale bound on excess cost is
+less than 0.01% of the budget, even at maximum depth. This is a bound on
+rounding to whole updates. It gives no bound on hardware timing errors.
+
+The [estimator](code/more/flops.py) counts two FLOPs per multiply-add.
+It prices full attention, including masked positions and queries at halted
+positions, for each executed pass. It prices FFNs and halt heads for active
+rows, charges MoRE's router once per token per block, and includes the
+vocabulary projection. The training estimate is three times forward matrix
+work plus one replay of checkpointed blocks. The output projection is
+outside the replay. The count excludes elementwise operations, softmax,
+normalization, optimizer work, validation and I/O. Fused kernels can execute
+different amounts of work. Measure throughput, GPU hours and peak memory
+separately before making hardware-efficiency claims.
+
+The learning rate uses the fraction spent through the current update.
+The ponder penalty uses the fraction spent before that update. Validation
+runs when compute first crosses 25%, 50%, 75% and 100% of the budget.
+Use the last validation loss for the endpoint comparison. The lowest loss
+seen during training can come from an earlier checkpoint.
+
+- `fineweb-edu-iso-flops-milestones.tsv` contains 60 validation records
+  after all 15 runs finish. Plot `val/task_loss` against `compute/flops_used`
+  and show `tokens`. The nominal fraction is `compute/budget_fraction`,
+  and `compute/fraction` is the actual fraction. Component costs and
+  `compute/training_flops` describe the last update. Cumulative counts
+  exceed 64 bits, so preserve them as Python integers when auditing.
+- `fineweb-edu-iso-flops-seeds.tsv` records the 15 endpoints. The matching
+  `-summary.tsv` includes mean and sample SD for loss and tokens, plus
+  maximum overshoot. The `-seed-sensitivity.tsv` file reports paired
+  differences with each seed held out in turn.
+- Per-seed `milestones.tsv` replaces `epochs.tsv` for this study. Resume
+  restores cumulative compute and validation history from `latest.pt`.
+  Token-based runtime estimates below apply only to the equal-data study.
 
 ## Provision the VM
 
@@ -62,13 +122,18 @@ also imports tiktoken. Only the VM command installs dependencies.
 python3 run_scale.py --plan
 python3 run_scale.py --smoke --work-dir /tmp/more-check --max-updates 11
 python3 run_scale.py --smoke --work-dir /tmp/more-check
+python3 run_scale.py --plan --iso-flops
+python3 run_scale.py --smoke --iso-flops --work-dir /tmp/more-check --max-updates 108
+python3 run_scale.py --smoke --iso-flops --work-dir /tmp/more-check
 python3 code/test_scale.py
 ```
 
 The plan counts parameters on PyTorch's metadata device. The smoke run
 uses synthetic IDs and roughly 3.65M parameters per model on CPU. The
-two invocations pause just inside MoR and finish all 15 model-epochs.
-Add `--cuda` to both smoke commands for a separate BF16 fixture.
+default smoke pair pauses in MoR and then completes five short epochs
+for every architecture and seed. The iso-FLOPs pair pauses after MoE
+and 27 MoR updates in seed 42, then finishes all 15 runs. Add `--cuda`
+to both commands of a smoke pair for a separate BF16 fixture.
 Smoke losses have no scientific interpretation.
 
 On the A100, adding `--max-updates 3` to the **VM command** prepares the
@@ -128,13 +193,13 @@ largest total gap is 184,345 parameters (0.0123% of MoRE). Stored capacity
 is matched within 0.1% both with and without embeddings. Active FLOPs,
 activation memory and training time vary.
 
-The budget applies the approximate [Chinchilla](https://arxiv.org/abs/2203.15556)
+The equal-data budget applies the approximate [Chinchilla](https://arxiv.org/abs/2203.15556)
 heuristic of 20 predictions per stored MoRE parameter to each independent
 model run. Every seed and architecture gets one pass over the same
 30,025,498,200 training targets. The five seeds differ in initialization
 and training RNG, not corpus identity: this is a controlled comparison, not
 five corpora or 150B unique tokens. Each architecture processes 150.13B
-targets across its five runs; the complete 3×5 study processes 450.36B
+targets across its five runs. The complete 3×5 equal-data study processes 450.38B
 predictions. The 20:1 budget applies per run, not summed over seeds. Sparse
 recursive compute also differs from the dense scaling-law setting; this is
 not proof of compute optimality.
@@ -168,7 +233,7 @@ corpus, shard progress and checksummed manifest. Each
 | `fineweb-edu-seed-sensitivity.tsv` | Paired validation-loss differences for every architecture pair with all seeds and with each seed held out. |
 | `fineweb-edu-study.json` | Records whether the best arm and every pairwise direction remain stable when one seed is held out. |
 
-Validation runs every 1,000 updates and at the one-pass endpoint. The launcher
+Equal-data validation runs every 1,000 updates and at the one-pass endpoint. The launcher
 replaces `latest.pt` every 500 updates, on validation and at a requested
 update limit. A hard stop can lose work since the last completed save.
 On restart it repeats an unfinished data shard or restores the committed
@@ -176,13 +241,13 @@ update, archives trailing TSV rows, repairs a pending best-model save and
 skips finished arms. CUDA runs use a fixed seed with nondeterministic
 kernels, so bitwise equality after restart is not guaranteed.
 
-## Runtime scenarios (not A100 measurements)
+## Equal-data runtime scenarios
 
 No full 1.5B training or A100 throughput measurement has been made. Runtime
 depends on architecture; MoR's recursive wide FFN can be materially slower
 than its parameter-matched alternatives. For scale planning, the table below
 uses a hypothetical *effective aggregate* throughput across all architectures
-and all 450.36B predictions. It is a sensitivity analysis, not a benchmark.
+and all 450.38B predictions. The scenarios show how runtime depends on throughput.
 
 | Effective predictions/s per A100 | 1 A100, sequential | 2 A100s, ideal 2× | 2 A100s, five-seed 3:2 split* |
 |---:|---:|---:|---:|

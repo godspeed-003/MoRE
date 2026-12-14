@@ -2543,6 +2543,15 @@ the co-author's agent. Not part of `plan.md` §0–11. Companion paper task:
   and train the five-seed one-pass study on the full packed corpus when the
   VM is available. The current runtime table is a throughput sensitivity
   analysis, not an A100 measurement.
+- [x] **T-SCALE.4** Add a separate five-seed iso-FLOPs ablation to
+  [the VM launcher](run_scale.py). Match the estimated matrix cost of
+  one MoE pass, record actual target counts and evaluate at four common
+  fractions of the budget. **Verification** used `python code/test_scale.py`
+  (15 passed from a clean ZIP), `python run_scale.py --smoke --iso-flops --cuda`
+  (RTX 3050, 15 runs and 60 validation points), and a separate interrupted
+  CPU fixture. The extracted `--plan --iso-flops` verified the 1.5B budget of
+  108,717,307,631,166,689,280 matrix FLOPs per run on the metadata device.
+  Full-scale execution and A100 measurements remain open.
 
 ## Standing constraints (apply to every task above)
 - Primary metric is **validation task loss**, never `total_loss`.

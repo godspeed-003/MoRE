@@ -18,12 +18,13 @@ import torch
 
 from . import scale as s
 from . import scale_data as sd
+from .flops import set_budgets, validate_progress
 
 
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
 
 
-def design(smoke, cuda):
+def design(smoke, cuda, iso_flops=False):
     raw = json.loads(s.DEFAULT.read_text(encoding="utf8"))
     if smoke:
         raw["model"].update(d_model=64, n_heads=4, num_blocks=2, max_depth=3)
@@ -33,11 +34,17 @@ def design(smoke, cuda):
         # real scale protocol below is one pass over the full corpus.
         raw["training"].update(epochs=5, precision="bf16" if cuda else "fp32", accumulation=2,
                                warmup_updates=2, log_every=1, save_every=3, eval_every=5)
+    fixture_tokens = 77 if smoke else None
+    if smoke and iso_flops:
+        # Many small updates keep the budget granularity visible. Leave a
+        # short final sequence to check the one-pass cost calculation.
+        raw["training"].update(epochs=1, accumulation=1, log_every=10, save_every=40)
+        fixture_tokens = 80 * raw["data"]["seq_len"] + 13
     configs = {a: s.resolve(raw, a) for a in s.ARMS}
-    plans = {a: s.plan(cfg, smoke_epoch_tokens=77 if smoke else None)
+    plans = {a: s.plan(cfg, smoke_epoch_tokens=fixture_tokens)
              for a, cfg in configs.items()}
     ref = plans["more"]
-    expected_epochs = 5 if smoke else 1
+    expected_epochs = 5 if smoke and not iso_flops else 1
     for plan in plans.values():
         if plan["epochs"] != expected_epochs or any(plan[k] != ref[k] for k in (
                 "target_tokens", "tokens_per_epoch", "tokens_per_update", "optimizer_updates")):
@@ -47,13 +54,18 @@ def design(smoke, cuda):
             raise ValueError("Parameter match failed")
         if not smoke and abs(plan["parameters"]/1.5e9 - 1) > .001:
             raise ValueError("Expected 1.5B parameters")
+    if iso_flops:
+        # One MoE pass caps the shared compute. Other arms may reach the
+        # target earlier and stop at different positions on the same stream.
+        set_budgets(configs, plans, intervals=4)
     return raw, configs, plans
 
 
-def corpus(work, train_tokens, val_tokens, smoke):
+def corpus(work, train_tokens, val_tokens, smoke, iso_flops=False):
     source = sd.SOURCE if not smoke else dict(kind="synthetic-uniform-smoke", seed=42,
                                              vocab_size=sd.SOURCE["vocab_size"])
-    root = work / "data" / ("smoke" if smoke else "fineweb-edu")
+    fixture = "smoke-iso-flops" if iso_flops else "smoke"
+    root = work / "data" / (fixture if smoke else "fineweb-edu")
     manifest = root / "manifest.json"
     if not manifest.exists():
         if smoke:
@@ -75,16 +87,23 @@ def corpus(work, train_tokens, val_tokens, smoke):
 
 def engine_digest():
     h = hashlib.sha256()
-    for name in ("model", "scale", "scale_data", "scale_matrix", "seeding", "run_context", "config"):
+    for name in ("model", "scale", "scale_data", "scale_matrix", "flops", "seeding", "run_context", "config"):
         path = Path(__file__).with_name(name + ".py")
         h.update(path.read_text(encoding="utf8").encode("utf8"))
     return h.hexdigest()
+
+
+def label_for(smoke, cuda, iso_flops):
+    name = "smoke-" + ("cuda" if cuda else "cpu") if smoke else "fineweb-edu"
+    return name + ("-iso-flops" if iso_flops else "")
 
 
 def comparison(directory, state, configs):
     """Regenerate from completed, provenance-checked runs. Never rank a partial arm."""
     rows = []
     summary = {}
+    iso_flops = "compute_budget" in configs["moe"]
+    key = "final_budget" if iso_flops else "final_epoch"
     for arm, entry in state["runs"].items():
         if entry["status"] != "complete":
             continue
@@ -99,14 +118,26 @@ def comparison(directory, state, configs):
                 or saved["provenance"]["experiment_id"] != entry["id"]
                 or not all((root / f).is_file() for f in ("checkpoint.pt", "latest.pt", "results.tsv"))):
             raise ValueError(f"Incomplete or incompatible run for {arm}")
-        history = metrics["epoch_history"]
-        expected_epochs = state["protocol"]["plans"][arm]["epochs"]
-        if (len(history) != expected_epochs or metrics["tokens"] != cfg["training"]["target_tokens"]
-                or metrics["val/task_loss"] != history[-1]["val/task_loss"]):
+        plan = state["protocol"]["plans"][arm]
+        if iso_flops:
+            history = metrics["compute_history"]
+            budget = cfg["compute_budget"]
+            validate_progress(metrics, history, budget)
+            if (not metrics["compute/target_reached"] or entry["tokens"] != metrics["tokens"]
+                    or entry["step"] != metrics["step"]
+                    or (arm == "moe" and (metrics["tokens"] != plan["target_tokens"]
+                                         or metrics["compute/flop_overshoot"] != 0))):
+                raise ValueError(f"Invalid compute endpoint for {arm}")
+        else:
+            history = metrics["epoch_history"]
+            if len(history) != plan["epochs"] or metrics["tokens"] != plan["target_tokens"]:
+                raise ValueError(f"Incomplete epochs for {arm}")
+        if metrics["val/task_loss"] != history[-1]["val/task_loss"]:
             raise ValueError(f"Missing final evaluation for {arm}")
         for epoch, data in enumerate(history, 1):
-            if (data["epoch"] != epoch or data["tokens"] != epoch * cfg["training"]["tokens_per_epoch"]
-                    or data["step"] != epoch * cfg["training"]["updates_per_epoch"]):
+            if data["tokens"] != s.tokens_at(plan, data["step"]):
+                raise ValueError(f"Wrong token offset for {arm}")
+            if not iso_flops and (data["epoch"] != epoch or data["step"] != epoch * plan["updates_per_epoch"]):
                 raise ValueError(f"Wrong epoch boundary for {arm}")
             row = dict(architecture=arm, parameters=params, run=entry["id"], seed=cfg["provenance"]["seed"])
             for k in ("epoch", "step", "tokens", "val/task_loss", "val/perplexity",
@@ -114,25 +145,26 @@ def comparison(directory, state, configs):
                       "val/attention_passes", "val/entropy_term", "val/switch_aux_term",
                       "best_val_loss", "best_step", "perf/gpu_peak_alloc_gib"):
                 row[k] = data.get(k, "N/A")
+            if iso_flops:
+                row.update({k: v for k, v in data.items() if k.startswith("compute/")})
+                row["compute/budget_fraction"] = epoch / budget["intervals"]
+                row["perf/post_warmup_tokens_sec"] = data.get("perf/post_warmup_tokens_sec", "N/A")
             rows.append(row)
         summary[arm] = rows[-1]
-    if rows:
-        tmp = directory / "epochs.tsv.partial"
-        with tmp.open("w", encoding="utf8", newline="") as f:
-            writer = csv.DictWriter(f, list(rows[0]), delimiter="\t")
-            writer.writeheader()
-            writer.writerows(rows)
-        sd.publish(tmp, directory / "epochs.tsv")
+    _write_tsv(directory / ("milestones.tsv" if iso_flops else "epochs.tsv"), rows)
     report = dict(complete=len(summary) == len(s.ARMS), dataset=state["protocol"]["dataset"],
-                  group=state["protocol"]["group"], final_epoch=summary)
+                  group=state["protocol"]["group"], configs=state["protocol"]["configs"])
+    report[key] = summary
+    if iso_flops:
+        report["milestones"] = rows
     sd.save_json(directory / "comparison.json", report)
     return report
 
 
 def run(work, *, seed=42, smoke=False, cuda=False, plan_only=False, max_updates=None,
-        update_counter=None):
+        update_counter=None, iso_flops=False):
     work = Path(work)
-    raw, configs, plans = design(smoke, cuda)
+    raw, configs, plans = design(smoke, cuda, iso_flops)
     print(json.dumps(plans, indent=2), flush=True)
     if plan_only:
         return plans
@@ -142,8 +174,10 @@ def run(work, *, seed=42, smoke=False, cuda=False, plan_only=False, max_updates=
     s.check_device(configs["more"], plans["more"], device)
     if smoke:
         torch.set_num_threads(2)
-    label = ("smoke-" + device.type) if smoke else "fineweb-edu"
+    label = label_for(smoke, cuda, iso_flops)
     group = "scale_smoke_" + device.type if smoke else "scale_language_exploratory"
+    if iso_flops:
+        group += "_iso_flops"
     directory = work / f"{label}-seed{seed}"
     directory.mkdir(parents=True, exist_ok=True)
     # Independent seeds may run in separate processes/GPUs; serialize only
@@ -157,7 +191,7 @@ def run(work, *, seed=42, smoke=False, cuda=False, plan_only=False, max_updates=
         # fail while the first worker is preparing it.
         with FileLock(str(work / "corpus.lock"), timeout=7 * 24 * 3600):
             streams, digest, source = corpus(work, plans["more"]["tokens_per_epoch"],
-                                             raw["data"]["validation_tokens"], smoke)
+                                             raw["data"]["validation_tokens"], smoke, iso_flops)
         for arm in s.ARMS:
             s.stamp(configs[arm], plans[arm], seed, digest, source, group)
         protocol = dict(group=group, seed=seed, dataset=digest, plans=plans, engine=engine_digest(),
@@ -198,7 +232,7 @@ def run(work, *, seed=42, smoke=False, cuda=False, plan_only=False, max_updates=
                 ctx.open_log(append=True)
                 data = s.train(cfg, ctx, streams, device, plan, latest if latest.exists() else None,
                                stop_after=max_updates)
-            done = data["tokens"] == plan["target_tokens"]
+            done = data["compute/target_reached"] if iso_flops else data["tokens"] == plan["target_tokens"]
             updates_used = data["step"] - cfg["provenance"]["resumed_at_update"]
             if update_counter is not None:
                 update_counter[0] += updates_used
@@ -289,20 +323,25 @@ def seed_sensitivity(work, rows, *, label):
                     row["pairwise_direction_matches_full"] for row in rows_out[3:]))
 
 
-def study_summary(work, reports, seeds, *, smoke=False, cuda=False):
+def study_summary(work, reports, seeds, *, smoke=False, cuda=False, iso_flops=False):
     """Write the cross-seed records and, only when complete, mean/std summary."""
     work = Path(work)
-    label = "smoke-" + ("cuda" if cuda else "cpu") if smoke else "fineweb-edu"
+    label = label_for(smoke, cuda, iso_flops)
+    key = "final_budget" if iso_flops else "final_epoch"
     final_rows = []
     datasets = set()
     for seed in seeds:
         report = reports.get(seed) or {}
         if report.get("dataset") is not None:
             datasets.add(report["dataset"])
-        for arm, values in (report.get("final_epoch") or {}).items():
+        for arm, values in (report.get(key) or {}).items():
             row = {"seed": seed, "architecture": arm}
             row.update(values)
             final_rows.append(row)
+    if len(datasets) > 1 or len({json.dumps(r.get("configs"), sort_keys=True) for r in reports.values()}) > 1:
+        raise ValueError("Cannot compare seeds with different datasets or configurations")
+    if iso_flops and len({r["compute/flop_target"] for r in final_rows}) > 1:
+        raise ValueError("Cannot compare different FLOP budgets")
     final_rows.sort(key=lambda row: (int(row["seed"]), row["architecture"]))
     _write_tsv(work / (label + "-seeds.tsv"), final_rows)
 
@@ -335,6 +374,15 @@ def study_summary(work, reports, seeds, *, smoke=False, cuda=False):
                 "val_bits_per_token_mean": float(np.mean(bpt)),
                 "val_bits_per_token_std": float(np.std(bpt, ddof=1)),
             })
+            if iso_flops:
+                summary_rows[-1].update(
+                    flop_target=arm_rows[0]["compute/flop_target"],
+                    max_overshoot_pct=100 * max(numbers("compute/flop_overshoot")) / arm_rows[0]["compute/flop_target"],
+                    tokens_mean=float(np.mean(numbers("tokens"))),
+                    tokens_std=float(np.std(numbers("tokens"), ddof=1)))
+        if iso_flops:
+            _write_tsv(work / (label + "-milestones.tsv"),
+                       [row for seed in seeds for row in reports[seed]["milestones"]])
         _write_tsv(work / (label + "-summary.tsv"), summary_rows)
         sensitivity = seed_sensitivity(work, final_rows, label=label)
     else:
@@ -351,7 +399,7 @@ def study_summary(work, reports, seeds, *, smoke=False, cuda=False):
 
 
 def run_study(work, *, seeds=DEFAULT_SEEDS, smoke=False, cuda=False,
-              plan_only=False, max_updates=None, allow_subset=False):
+              plan_only=False, max_updates=None, allow_subset=False, iso_flops=False):
     """Run all canonical seeds against one corpus and aggregate final metrics.
 
     ``max_updates`` is a global additional-update budget across seeds.  This is
@@ -363,7 +411,7 @@ def run_study(work, *, seeds=DEFAULT_SEEDS, smoke=False, cuda=False,
     if not seeds:
         raise ValueError("At least one study seed is required")
     if plan_only:
-        return run(work, seed=seeds[0], smoke=smoke, cuda=cuda, plan_only=True)
+        return run(work, seed=seeds[0], smoke=smoke, cuda=cuda, plan_only=True, iso_flops=iso_flops)
     if not smoke and seeds != DEFAULT_SEEDS and not allow_subset:
         raise ValueError(f"The real comparison requires all canonical seeds {DEFAULT_SEEDS}")
     reports = {}
@@ -373,7 +421,7 @@ def run_study(work, *, seeds=DEFAULT_SEEDS, smoke=False, cuda=False,
             break
         updates_used = [0]
         reports[seed] = run(work, seed=seed, smoke=smoke, cuda=cuda,
-                            max_updates=remaining, update_counter=updates_used)
+                            max_updates=remaining, update_counter=updates_used, iso_flops=iso_flops)
         if remaining is not None:
             remaining -= updates_used[0]
     if allow_subset and seeds != DEFAULT_SEEDS:
@@ -383,10 +431,10 @@ def run_study(work, *, seeds=DEFAULT_SEEDS, smoke=False, cuda=False,
         print("Seed worker", "complete" if result["worker_complete"] else "paused",
               list(reports), Path(work), flush=True)
         return result
-    result = study_summary(work, reports, seeds, smoke=smoke, cuda=cuda)
+    result = study_summary(work, reports, seeds, smoke=smoke, cuda=cuda, iso_flops=iso_flops)
     if remaining is not None:
         result["remaining_updates"] = max(0, remaining)
-        label = ("smoke-" + ("cuda" if cuda else "cpu")) if smoke else "fineweb-edu"
+        label = label_for(smoke, cuda, iso_flops)
         sd.save_json(Path(work) / f"{label}-study.json", result)
     print("Study", "complete" if result["complete"] else "paused", Path(work), flush=True)
     return result

@@ -11417,3 +11417,42 @@ two-GPU 3:2 seed split implies about 313 days, versus 261 days under ideal
 2x scaling. These are arithmetic scenarios, not measured throughput.
 Verified only with tiny offline CPU fixtures; no full corpus, 1.5B run or
 A100 benchmark has been performed. See `SCALE_VM.md`.
+
+## 2026-12-15 — T-SCALE.4 · Five-seed iso-FLOPs ablation
+
+`run_scale.py --iso-flops` selects a separate comparison for seeds 42–46.
+`code/more/scale_matrix.py` uses the same shapes and validation stream as
+the equal-data study. `design` anchors the per-run budget to one MoE pass.
+`comparison` and `study_summary` export actual tokens, estimated matrix FLOPs
+and validation CE at the first whole update reaching each quarter of that
+budget. The final comparison uses the 100% evaluation. See
+[SCALE_VM.md](SCALE_VM.md#iso-flops-ablation) for launch and resume commands.
+
+**Failure tracing.** In `code/more/flops.py`, `forward_breakdown` prices full
+attention passes, active expert and halt rows, router decisions and the tied
+readout. Only the checkpointed blocks incur replay. In `code/more/scale.py`,
+`ScaleLM.forward` counts attention pairs before pooling different sequence
+lengths. `train` uses integer totals for milestone crossings, compute progress
+for the optimizer and ponder schedules, and the shared stream length as a
+ceiling. `restore` checks the saved cumulative total and milestone history
+against the budget and data offset. Resume older runs with their original
+engine. The budget and estimator version participate in the config hash.
+
+**Verification.** A clean extraction of `output/MoRE_1p5B_VM.zip` passed
+all 15 tests in `code/test_scale.py`. CPU `FlopCounterMode` with math SDPA
+matched all three arms with checkpointing on and off. The fused CPU kernel
+hid both attention products in the 21-target MoE fixture (1,623,264 versus
+1,731,168 FLOPs). The math backend exposes the missing 107,904. An interrupted
+CPU run resumed after 27 MoR updates and matched uninterrupted weights and
+non-timing metrics. The extracted launcher also resumed to all 60 validation
+points and 18 paired comparison rows. Two-GPU dispatch was simulated.
+
+The RTX 3050 BF16 fixture (`scale-work/iso-verify-1797273099610`, synthetic
+IDs, approximately 3.65M parameters) completed 15 runs. Recomputing all
+1,074 update costs with the packaged code reproduced the recorded totals
+and all four aggregate TSVs. Maximum final overshoot was 1.428% of
+51,862,940,544 estimated matrix FLOPs. Smoke losses carry no model-quality
+claim. The 1.5B metadata plan gives 108,717,307,631,166,689,280 FLOPs per
+arm and seed with a worst-case whole-update excess below 0.01%. PyTorch
+checkpoints, JSON and TSV preserved that integer and its two neighbours.
+No full data download, 1.5B training or A100 benchmark was run.

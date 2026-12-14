@@ -1,4 +1,5 @@
 """Scale protocol tests. No full training allocation or dataset download."""
+import copy
 import csv
 import io
 import json
@@ -15,6 +16,7 @@ import torch
 from more import scale as s
 from more import scale_data as sd
 from more import scale_matrix as matrix
+from more import flops
 
 
 def small(arm="more", precision="fp32"):
@@ -89,6 +91,129 @@ class ScaleTests(unittest.TestCase):
         raw["training"]["precision"] = "fp16"
         with self.assertRaises(ValueError):
             s.resolve(raw)
+
+    def test_iso_flops_full_scale_plan(self):
+        """Check the 1.5B protocol on meta, including its short last context."""
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            with mock.patch.object(matrix, "corpus", side_effect=AssertionError("download")), \
+                 mock.patch.object(s, "train", side_effect=AssertionError("training")):
+                plans = matrix.run_study(tmp, plan_only=True, iso_flops=True)
+            self.assertFalse(list(Path(tmp).iterdir()))
+        _, cfgs, standard = matrix.design(False, False)
+        # Independent count for the one-pass MoE: 4 projections, two 4d
+        # FFN matrices, one 6-way router, two attention products per block.
+        n, d, length = 30_025_498_200, 2304, 2048
+        contexts, tail = divmod(n, length)
+        pairs = contexts * length**2 + tail**2
+        blocks = 5 * (2*n*(12*d*d + 6*d) + 4*d*pairs)
+        expected = 4*blocks + 6*n*d*50257
+        self.assertGreater(expected, 2**63)
+        self.assertEqual(expected, 108_717_307_631_166_689_280)
+        for arm, plan in plans.items():
+            budget = plan["compute_budget"]
+            self.assertEqual(budget["target"], expected)
+            self.assertEqual(budget["intervals"], 4)
+            self.assertLess(budget["max_update"] * 10_000, expected)
+            self.assertEqual(plan["parameters"], standard[arm]["parameters"])
+            self.assertEqual(plan["target_tokens"], n)
+            self.assertNotIn("compute_budget", standard[arm])
+            cfg = copy.deepcopy(cfgs[arm])
+            cfg["compute_budget"] = budget
+            self.assertNotEqual(s.config_hash(cfgs[arm]), s.config_hash(cfg))
+            self.assertGreaterEqual(flops.fixed_depth_cost(cfg, n, 1), expected)
+        last_cost = flops.fixed_depth_cost(cfgs["moe"], plans["moe"]["final_update_tokens"], 1)
+        self.assertEqual(expected, 229_076 * plans["moe"]["compute_budget"]["max_update"] + last_cost)
+        # The last possible integer on either side of the boundary should
+        # be distinguishable even when both round to the same float.
+        row = {"compute/flops_used": expected, "compute/training_flops": last_cost,
+               "compute/flop_target": expected, "compute/milestone": 4}
+        flops.check_crossing(row, plans["moe"]["compute_budget"], 4)
+        for invalid in (expected - 1, expected + last_cost):
+            row["compute/flops_used"] = invalid
+            with self.assertRaises(ValueError):
+                flops.check_crossing(row, plans["moe"]["compute_budget"], 4)
+
+    def test_flops_against_pytorch(self):
+        """Trace the matmuls, including a short sequence and checkpoint replay."""
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from torch.utils.flop_counter import FlopCounterMode
+
+        for arm in s.ARMS:
+            for remat in (False, True):
+                with self.subTest(arm=arm, remat=remat):
+                    torch.manual_seed(42)
+                    cfg = small(arm)
+                    cfg["training"].update(checkpoint_blocks=remat, micro_batch=2)
+                    model = s.ScaleLM(cfg)
+                    stream = np.arange(22, dtype=np.uint16)
+                    # The fused CPU SDPA kernel hides both attention products
+                    # from FlopCounterMode. Expose them as explicit matmuls.
+                    with sdpa_kernel(SDPBackend.MATH), FlopCounterMode(display=False) as counter:
+                        values = s.window(model, cfg, stream, torch.device("cpu"), 0, 21, .001)
+                    cost = flops.forward_breakdown(values, cfg, 21)
+                    self.assertEqual(cost["training_flops"], counter.get_total_flops())
+                    if arm == "moe":
+                        self.assertEqual(cost["training_flops"], flops.fixed_depth_cost(cfg, 21, 1))
+                    if arm == "more":
+                        self.assertGreater(values["attn_query_slots"], values["expert_evaluations"])
+                        self.assertEqual(cost["router"], 2 * 16 * 6 * 21 * 2)
+                    self.assertEqual(cost["replay_flops"],
+                                     cost["forward_flops"] - cost["readout"] if remat else 0)
+
+    def test_flops_smoke_resume(self):
+        """Pause inside MoR. Verify all three endpoints against a fresh CPU run."""
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            work, fresh = Path(temp) / "paused", Path(temp) / "fresh"
+            _, cfgs, plans = matrix.design(True, False, True)
+            limit = plans["moe"]["optimizer_updates"] + 27
+            partial = matrix.run(work, smoke=True, iso_flops=True, max_updates=limit)
+            self.assertFalse(partial["complete"])
+            self.assertEqual(list(partial["final_budget"]), ["moe"])
+            folder = "smoke-cpu-iso-flops-seed42"
+            state = json.loads((work / folder / "matrix.json").read_text())
+            self.assertEqual(state["runs"]["mor"]["step"], 27)
+            resumed = matrix.run(work, smoke=True, iso_flops=True)
+            baseline = matrix.run(fresh, smoke=True, iso_flops=True)
+            self.assertTrue(resumed["complete"] and baseline["complete"])
+            self.assertEqual(len(resumed["milestones"]), 12)
+            self.assertFalse((work / "smoke-cpu-seed42").exists())
+            for arm in s.ARMS:
+                budget = cfgs[arm]["compute_budget"]
+                def read_run(directory, report):
+                    root = directory / folder / "runs" / report["final_budget"][arm]["run"]
+                    state = torch.load(root / "latest.pt", map_location="cpu", weights_only=True)
+                    with (root / "results.tsv").open(encoding="utf8", newline="") as f:
+                        rows = list(csv.DictReader(f, delimiter="\t"))
+                    used = crossings = 0
+                    for step, row in enumerate(rows, 1):
+                        self.assertEqual(step, int(row["step"]))
+                        self.assertEqual(s.tokens_at(plans[arm], step), int(row["tokens"]))
+                        previous = used
+                        used += int(row["compute/training_flops"])
+                        self.assertEqual(used, int(row["compute/flops_used"]))
+                        if row["compute/milestone"] != "N/A":
+                            crossings += 1
+                            self.assertEqual(int(row["compute/milestone"]), crossings)
+                            self.assertLess(4 * previous, crossings * budget["target"])
+                            self.assertGreaterEqual(4 * used, crossings * budget["target"])
+                            point = state["history"][crossings - 1]
+                            self.assertEqual(point["compute/flops_used"], used)
+                            self.assertEqual(point["val/task_loss"], float(row["val/task_loss"]))
+                    self.assertEqual(crossings, 4)
+                    self.assertEqual(used, state["flops"])
+                    self.assertEqual(used - budget["target"], state["metrics"]["compute/flop_overshoot"])
+                    self.assertLess(used - budget["target"], budget["max_update"])
+                    return state, [{k: v for k, v in r.items() if not k.startswith("perf/")} for r in rows]
+
+                a, log_a = read_run(work, resumed)
+                b, log_b = read_run(fresh, baseline)
+                self.assertEqual(log_a, log_b)
+                for k, v in a["model"].items():
+                    self.assertTrue(torch.equal(v, b["model"][k]), (arm, k))
+                with self.assertRaises(ValueError):
+                    flops.validate_progress(a["metrics"], a["history"][1:], budget)
+                with self.assertRaises(ValueError):
+                    flops.validate_progress(a["metrics"], a["history"], dict(budget, target=budget["target"]+1))
 
     def test_stream_offsets(self):
         source = np.arange(50, dtype=np.uint16)
@@ -297,7 +422,7 @@ class ScaleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
             seen = []
 
-            def fake_run(work, *, seed, smoke, cuda, max_updates, update_counter):
+            def fake_run(work, *, seed, smoke, cuda, max_updates, update_counter, iso_flops=False):
                 seen.append(seed)
                 update_counter[0] += 2
                 return {"complete": True, "dataset": "fixture", "final_epoch": {}}
@@ -309,6 +434,11 @@ class ScaleTests(unittest.TestCase):
 
     def test_two_gpu_worker_dispatch(self):
         """The VM launcher assigns disjoint canonical seed groups to GPUs."""
+        for iso_flops in (False, True):
+            with self.subTest(iso_flops=iso_flops):
+                self._check_dispatch(iso_flops)
+
+    def _check_dispatch(self, iso_flops):
         project = Path(__file__).resolve().parents[1]
         if str(project) not in sys.path:
             sys.path.insert(0, str(project))
@@ -319,6 +449,8 @@ class ScaleTests(unittest.TestCase):
             child.wait.return_value = 0
         argv = ["run_scale.py", "--vm", "--current-env", "--workers", "2",
                 "--devices", "0", "1", "--work-dir", "scale-worker-test"]
+        if iso_flops:
+            argv.append("--iso-flops")
         with (mock.patch.object(sys, "argv", argv),
               mock.patch.object(run_scale.subprocess, "Popen", side_effect=children) as popen,
               mock.patch.object(matrix, "run_study", return_value={"complete": True}) as study):
@@ -340,6 +472,9 @@ class ScaleTests(unittest.TestCase):
         study.assert_called_once()
         self.assertEqual(study.call_args.kwargs["seeds"], [42, 43, 44, 45, 46])
         self.assertTrue(study.call_args.kwargs["cuda"])
+        self.assertEqual(study.call_args.kwargs["iso_flops"], iso_flops)
+        for command in commands:
+            self.assertEqual("--iso-flops" in command, iso_flops)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
                          "CUDA bf16 unavailable")
